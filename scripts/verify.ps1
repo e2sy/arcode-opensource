@@ -118,6 +118,39 @@ if ((Test-Path $cliExe) -and (Test-Path $hashFile)) {
     Fail 'cannot verify CLI hash (file missing)'
 }
 
+Section 'Egress route parity'
+# The renderer calls /_arcodeapp/* on the local engine. If a CLI build with a
+# different route prefix is staged, every egress action returns HTTP 404.
+$egressRoutes = @(
+    '/_arcodeapp/egress', '/_arcodeapp/egress/config', '/_arcodeapp/egress/probe',
+    '/_arcodeapp/egress/rotate', '/_arcodeapp/egress/test-node',
+    '/_arcodeapp/egress/warp', '/_arcodeapp/egress/clear-burnt',
+    '/_arcodeapp/egress/clear-history', '/_arcodeapp/egress/harvest',
+    '/_arcodeapp/freebuff', '/_arcodeapp/qoder', '/_arcodeapp/reset-limits',
+    '/_arcodeapp/abliterated'
+)
+$rendererDir = Join-Path $Root 'app\desktop-pkg\out\renderer\assets'
+$rendererCalls = ''
+if (Test-Path -LiteralPath $rendererDir) {
+    foreach ($f in Get-ChildItem -LiteralPath $rendererDir -File -Filter '*.js') {
+        $rendererCalls += [System.IO.File]::ReadAllText($f.FullName)
+    }
+}
+if ($rendererCalls.Contains('/_arcodeapp/')) { Pass 'renderer calls /_arcodeapp/*' }
+else { Fail 'renderer does not call /_arcodeapp/*' }
+if ($rendererCalls -match '(?i)/_olliecode/') { Fail 'renderer still calls /_olliecode/* (stale fork prefix)' }
+
+if (Test-Path -LiteralPath $cliExe) {
+    $cliText = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($cliExe))
+    $missingRoutes = @($egressRoutes | Where-Object { -not $cliText.Contains($_) })
+    if ($missingRoutes.Count -eq 0) { Pass ('engine serves all ' + $egressRoutes.Count + ' /_arcodeapp/* routes') }
+    else { Fail ('engine missing routes: ' + ($missingRoutes -join ', ')) }
+    if ($cliText -match '(?i)/_olliecode/') { Fail 'engine serves /_olliecode/* (wrong fork prefix; rotate returns HTTP 404)' }
+    else { Pass 'engine has no stale /_olliecode/* routes' }
+} else {
+    Fail 'cannot check engine routes (opencode-cli.exe missing)'
+}
+
 Section 'Source tree parity'
 if ((Test-Path $appMain) -and (Test-Path $srcMain)) {
     $a = (Get-FileHash $appMain -Algorithm SHA256).Hash

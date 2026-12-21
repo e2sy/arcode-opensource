@@ -8,6 +8,8 @@
 | App opens to a license/activation screen | You are running the old licensed build, not `app\arcode.exe` | Launch from `app\arcode.exe` in this repo |
 | Second launch immediately exits | Another instance holds the single-instance lock | Bring the existing window forward or close it first |
 | Blank window | Renderer assets missing or blocked | Confirm `app\desktop-pkg\out\renderer\index.html` exists; run `scripts\verify.ps1` |
+| `Egress rotation failed` / `HTTP 404` when switching IP | Engine was built with a different route prefix than the renderer (`/_olliecode/*` vs `/_arcodeapp/*`) | Use the engine shipped in this repo's Releases; `scripts\verify.ps1` now checks route parity |
+| `IP Switch Failed` with a `detail` but no toast | Backend reachable, method failed (WARP missing, no node configured) | Check the Shield dialog; install WARP or add a proxy node |
 | `Unable to move the cache: Access is denied` | Two instances sharing one user-data dir | Close other instances, or set `OPENCODE_DESKTOP_USER_DATA` to a separate folder |
 
 If the app will not start cleanly, capture logs with:

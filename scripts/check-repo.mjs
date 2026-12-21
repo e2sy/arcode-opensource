@@ -136,7 +136,25 @@ if (fs.existsSync(mainSrc)) {
   check('source-gate-free', false, 'src/desktop/out/main/index.js missing')
 }
 
-// 7. Docs sanity: no placeholder markers left behind in our own files.
+// 7. Egress route prefix parity: the renderer calls /_arcodeapp/* on the local
+//    engine. A stale fork prefix in either half makes rotation return 404.
+const rendererAssets = path.join(root, 'src', 'desktop', 'out', 'renderer', 'assets')
+if (fs.existsSync(rendererAssets)) {
+  const calls = fs.readdirSync(rendererAssets)
+    .filter((n) => n.endsWith('.js'))
+    .map((n) => fs.readFileSync(path.join(rendererAssets, n), 'utf8'))
+    .join('\n')
+  const usesArcode = calls.includes('/_arcodeapp/')
+  const usesOllie = /\/_olliecode\//i.test(calls)
+  check('egress-route-parity', usesArcode && !usesOllie,
+    usesArcode && !usesOllie
+      ? 'renderer calls /_arcodeapp/* only'
+      : usesOllie ? 'renderer still calls /_olliecode/*' : 'renderer has no /_arcodeapp/* calls')
+} else {
+  check('egress-route-parity', false, 'src/desktop/out/renderer/assets missing')
+}
+
+// 8. Docs sanity: no placeholder markers left behind in our own files.
 //    Bundled third-party assets under src/desktop/out/renderer/assets and
 //    src/desktop/resources are excluded (their vendored grammars contain
 //    TODO/FIXME markers upstream).
