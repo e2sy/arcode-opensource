@@ -1,0 +1,2 @@
+import{G_ as e,U_ as t,gv as n,xv as r}from"./main-CfpkwrXc.js";var i=e(`<div>`);function a(e){let[a,o]=r(e,[`class`,`classList`]);return(()=>{var e=i();return t(e,n(o,{role:`separator`,"aria-orientation":`horizontal`,"data-component":`divider-v2`,get classList(){return{...a.classList,[a.class??``]:!!a.class}}}),!1,!1),e})()}export{a as t};
+//# sourceMappingURL=divider-BzqaCtng.js.map

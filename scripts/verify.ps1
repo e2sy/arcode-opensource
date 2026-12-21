@@ -1,0 +1,138 @@
+#requires -Version 5.1
+<#
+.SYNOPSIS
+    Verifies the Arcode Open Source tree: no license gate, no private keys,
+    every required runtime file present.
+
+.DESCRIPTION
+    Exit code 0 when the tree is clean. Any failed check prints FAIL and the
+    script exits 1.
+#>
+[CmdletBinding()]
+param(
+    [string]$Root = ''
+)
+
+$ErrorActionPreference = 'Stop'
+if ([string]::IsNullOrWhiteSpace($Root)) {
+    $scriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
+    $Root = Split-Path -Parent $scriptDir
+}
+$script:Failures = 0
+
+function Pass([string]$Message) { Write-Host ("  [ok]   " + $Message) }
+function Fail([string]$Message) { $script:Failures++; Write-Host ("  [FAIL] " + $Message) }
+function Section([string]$Name) { Write-Host ""; Write-Host ("== " + $Name) }
+
+$appMain     = Join-Path $Root 'app\desktop-pkg\out\main\index.js'
+$srcMain     = Join-Path $Root 'src\desktop\out\main\index.js'
+$launcherExe = Join-Path $Root 'app\arcode.exe'
+$cliExe      = Join-Path $Root 'app\desktop-pkg\resources\opencode-cli.exe'
+
+Section 'Bundle gate state'
+foreach ($pair in @(@{ Name = 'app bundle'; Path = $appMain }, @{ Name = 'src bundle'; Path = $srcMain })) {
+    if (-not (Test-Path $pair.Path)) { Fail ($pair.Name + ' missing: ' + $pair.Path); continue }
+    $text = [System.IO.File]::ReadAllText($pair.Path)
+
+    if ($text.Contains('async function Wt(e={}){return;')) { Pass ($pair.Name + ': startup gate returns immediately') }
+    else { Fail ($pair.Name + ': startup gate not disabled') }
+
+    if ($text.Contains('arcode-open-source: no license gate')) { Pass ($pair.Name + ': open-source marker present') }
+    else { Fail ($pair.Name + ': open-source marker missing') }
+
+    if (-not $text.Contains('startsWith(`2027.`)')) { Pass ($pair.Name + ': no version-locked 2027.x checks') }
+    else { Fail ($pair.Name + ': version-locked 2027.x checks remain') }
+
+    if ($text.Contains('async function Wt(e={}){if(')) { Fail ($pair.Name + ': gate body still reachable') }
+    else { Pass ($pair.Name + ': gate body unreachable') }
+
+    if ($text.Contains('no license gate */}let')) { Fail ($pair.Name + ': gate replacement closed Wt() early') }
+    else { Pass ($pair.Name + ': Wt() body remains scoped') }
+
+    $syntaxPath = Join-Path $env:TEMP ("arcode-syntax-" + [Guid]::NewGuid().ToString('N') + '.mjs')
+    try {
+        [System.IO.File]::WriteAllText($syntaxPath, $text)
+        $nodeCmd = Get-Command node -ErrorAction SilentlyContinue
+        if ($nodeCmd) {
+            $null = & $nodeCmd.Source --check $syntaxPath 2>&1
+            if ($LASTEXITCODE -eq 0) { Pass ($pair.Name + ': node --check passed') }
+            else { Fail ($pair.Name + ': node --check failed') }
+        } else {
+            Write-Host '  [skip] node not found; syntax check skipped'
+        }
+    } finally {
+        Remove-Item -LiteralPath $syntaxPath -Force -ErrorAction SilentlyContinue
+    }
+}
+
+Section 'No secrets or license-server material'
+$forbiddenNames = @('private.pem', 'public.pem', 'licenses.json', 'license.json', 'server-key.pem')
+$forbiddenHits = Get-ChildItem -Path $Root -Recurse -File -Force -ErrorAction SilentlyContinue |
+    Where-Object { $forbiddenNames -contains $_.Name }
+if ($forbiddenHits) {
+    $forbiddenHits | ForEach-Object { Fail ('forbidden file present: ' + $_.FullName.Substring($Root.Length + 1)) }
+} else {
+    Pass 'no private keys, issued licenses, or license caches in tree'
+}
+
+$licenseServerDir = Join-Path $Root 'license-server'
+if (Test-Path $licenseServerDir) { Fail 'license-server directory must not ship' }
+else { Pass 'no license-server directory' }
+
+Section 'Runtime payload'
+$required = @(
+    'app\arcode.exe',
+    'app\VERSION',
+    'app\desktop-pkg\package.json',
+    'app\desktop-pkg\out\main\index.js',
+    'app\desktop-pkg\out\preload\index.cjs',
+    'app\desktop-pkg\out\renderer\index.html',
+    'app\desktop-pkg\resources\opencode-cli.exe',
+    'app\desktop-pkg\resources\opencode-cli.exe.hash',
+    'app\desktop-pkg\resources\opencode-cli.version',
+    'app\electron\electron.exe',
+    'app\freebuff\freebuff.exe',
+    'app\freebuff\rg.exe',
+    'app\deps\tor\tor.exe',
+    'app\deps\wireproxy\wireproxy.exe',
+    'app\deps\impersonate\curl-impersonate.exe',
+    'app\shortcuts\arcode.vbs',
+    'src\desktop\package.json',
+    'src\desktop\out\main\index.js',
+    'src\desktop\out\preload\index.cjs',
+    'src\desktop\out\renderer\index.html'
+)
+foreach ($rel in $required) {
+    $full = Join-Path $Root $rel
+    if (Test-Path $full) { Pass ('present: ' + $rel) } else { Fail ('missing: ' + $rel) }
+}
+
+Section 'CLI integrity hash'
+$hashFile = Join-Path $Root 'app\desktop-pkg\resources\opencode-cli.exe.hash'
+if ((Test-Path $cliExe) -and (Test-Path $hashFile)) {
+    $expected = (Get-Content $hashFile -Raw).Trim().ToLowerInvariant()
+    $actual = (Get-FileHash $cliExe -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($expected -eq $actual) { Pass ('opencode-cli.exe sha256 matches .hash (' + $actual.Substring(0, 16) + '...)') }
+    else { Fail ('opencode-cli.exe sha256 mismatch: expected ' + $expected + ' got ' + $actual) }
+} else {
+    Fail 'cannot verify CLI hash (file missing)'
+}
+
+Section 'Source tree parity'
+if ((Test-Path $appMain) -and (Test-Path $srcMain)) {
+    $a = (Get-FileHash $appMain -Algorithm SHA256).Hash
+    $s = (Get-FileHash $srcMain -Algorithm SHA256).Hash
+    if ($a -eq $s) { Pass ('app and src main bundles are identical (sha256 ' + $a.Substring(0, 16) + '...)') }
+    else { Fail 'app and src main bundles differ; run scripts/build.ps1' }
+} else {
+    Fail 'cannot compare main bundles (file missing)'
+}
+
+Write-Host ""
+if ($script:Failures -eq 0) {
+    Write-Host 'OPEN-SOURCE VERIFY: PASS'
+    exit 0
+} else {
+    Write-Host ("OPEN-SOURCE VERIFY: FAIL (" + $script:Failures + " checks)")
+    exit 1
+}

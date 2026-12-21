@@ -1,0 +1,16 @@
+{
+  "name": "arcode-opensource",
+  "version": "2027.2.21.21",
+  "private": true,
+  "description": "Arcode desktop workspace — open-source, gate-free release.",
+  "license": "MIT",
+  "scripts": {
+    "patch": "node scripts/apply-opensource-patch.mjs app",
+    "verify": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify.ps1",
+    "build": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build.ps1",
+    "release:archive": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package-release.ps1"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}

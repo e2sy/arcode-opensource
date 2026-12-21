@@ -1,0 +1,2 @@
+import{ad as e,nv as t}from"./main-CfpkwrXc.js";function n(){let n=e(),r=n.ui,i=n.stores.mobileDiff;return t(r.SettingsRow,{id:`settings-mobile-diff-wrap`,get title(){return n.t(`settings.wrapLines.title`)},get description(){return n.t(`settings.wrapLines.description`)},get children(){return t(r.Switch,{get label(){return n.t(`settings.wrapLines.title`)},hideLabel:!0,get checked(){return i.value.wrap},onChange:e=>i.update(t=>{t.wrap=e})})}})}export{n as default};
+//# sourceMappingURL=settings-DcxInRta.js.map

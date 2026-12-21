@@ -1,0 +1,1 @@
+function e(e,t=64){if(!URL.canParse(e))return``;let n=new URL(e).host;return n.length>t?`…${n.slice(1-t)}`:n}export{e as t};

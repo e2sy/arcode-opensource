@@ -1,0 +1,34 @@
+# Normalise text files in the repository
+* text=auto
+
+*.ps1 text eol=crlf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.iss text eol=crlf
+*.js text eol=lf
+*.cjs text eol=lf
+*.mjs text eol=lf
+*.json text eol=lf
+*.md text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+
+# Binaries tracked in the source tree accept whatever bytes they carry
+*.wasm binary
+*.woff binary
+*.woff2 binary
+*.ttf binary
+*.otf binary
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.ico binary
+*.icns binary
+*.mp3 binary
+*.aac binary
+*.exe binary
+*.dll binary
+*.pak binary
+*.dat binary
+*.bin binary
+*.pdf binary

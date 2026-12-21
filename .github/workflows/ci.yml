@@ -1,0 +1,64 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  source-check:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Patch is idempotent on the source bundle
+        run: node scripts/apply-opensource-patch.mjs src/desktop
+
+      - name: Source bundle is gate-free
+        shell: pwsh
+        run: |
+          $s = Get-Content -Raw -LiteralPath 'src/desktop/out/main/index.js'
+          if ($s -notmatch 'async function Wt\(e=\{\}\)\{return;') { throw 'startup gate is reachable' }
+          if ($s -match 'async function Wt\(e=\{\}\)\{if\(') { throw 'gate body is reachable' }
+          if ($s -match 'startsWith\(`2027\.`\)') { throw 'version-locked 2027.x checks remain' }
+          if ($s -notmatch 'arcode-open-source: no license gate') { throw 'open-source marker missing' }
+          Write-Host 'source bundle gate-free'
+
+      - name: No keys, licenses or license-server material
+        shell: pwsh
+        run: |
+          $bad = Get-ChildItem -Recurse -File -Force |
+            Where-Object { $_.Name -in @('private.pem', 'public.pem', 'licenses.json', 'server-key.pem') }
+          if ($bad) {
+            $bad | ForEach-Object { Write-Host $_.FullName }
+            throw 'forbidden private material present'
+          }
+          if (Test-Path 'license-server') { throw 'license-server directory must not ship' }
+          Write-Host 'no private material'
+
+      - name: Source parity
+        shell: pwsh
+        run: |
+          $need = @(
+            'src/desktop/package.json',
+            'src/desktop/out/main/index.js',
+            'src/desktop/out/preload/index.cjs',
+            'src/desktop/out/renderer/index.html',
+            'scripts/apply-opensource-patch.mjs',
+            'scripts/build.ps1',
+            'scripts/verify.ps1',
+            'scripts/package-release.ps1',
+            'installer/arcode-opensource.iss',
+            'README.md',
+            'LICENSE'
+          )
+          $missing = $need | Where-Object { -not (Test-Path $_) }
+          if ($missing) { throw ('missing required files: ' + ($missing -join ', ')) }
+          Write-Host 'required files present'
