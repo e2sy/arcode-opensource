@@ -139,6 +139,14 @@ if (Test-Path -LiteralPath $rendererDir) {
 if ($rendererCalls.Contains('/_arcodeapp/')) { Pass 'renderer calls /_arcodeapp/*' }
 else { Fail 'renderer does not call /_arcodeapp/*' }
 if ($rendererCalls -match '(?i)/_olliecode/') { Fail 'renderer still calls /_olliecode/* (stale fork prefix)' }
+$rotationGuards = @(
+    'r?.result&&(c=r.result.id', 't?.capabilities?.torBundled',
+    'description:n.result?.toIp?', 'n.capabilities?.warpInstalled?q(null)',
+    'description:r?.result?.toIp?'
+)
+$missingGuards = @($rotationGuards | Where-Object { -not $rendererCalls.Contains($_) })
+if ($missingGuards.Count -eq 0) { Pass 'rotation error guards present in renderer' }
+else { Fail ('renderer missing rotation guards: ' + ($missingGuards -join ', ')) }
 
 if (Test-Path -LiteralPath $cliExe) {
     $cliText = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($cliExe))

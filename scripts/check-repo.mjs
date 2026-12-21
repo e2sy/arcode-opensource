@@ -150,6 +150,19 @@ if (fs.existsSync(rendererAssets)) {
     usesArcode && !usesOllie
       ? 'renderer calls /_arcodeapp/* only'
       : usesOllie ? 'renderer still calls /_olliecode/*' : 'renderer has no /_arcodeapp/* calls')
+
+  // Rotation responses can omit `result` or `capabilities` (failed wakes,
+  // offline engines). These guards keep that from throwing a TypeError.
+  const guards = [
+    ['pill-result', 'r?.result&&(c=r.result.id'],
+    ['warp-capabilities', 't?.capabilities?.torBundled'],
+    ['dialog-result', 'description:n.result?.toIp?'],
+    ['warp-action', 'n.capabilities?.warpInstalled?q(null)'],
+    ['tor-fallback', 'description:r?.result?.toIp?'],
+  ]
+  const missingGuards = guards.filter(([, anchor]) => !calls.includes(anchor)).map(([id]) => id)
+  check('rotation-error-guards', missingGuards.length === 0,
+    missingGuards.length ? 'missing: ' + missingGuards.join(', ') : `${guards.length} rotation error guards present`)
 } else {
   check('egress-route-parity', false, 'src/desktop/out/renderer/assets missing')
 }
