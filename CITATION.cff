@@ -1,0 +1,24 @@
+cff-version: 1.2.0
+message: "If you use Arcode Open Source in your work, please cite it as below."
+type: software
+title: "Arcode: open-source desktop coding workspace"
+version: "2027.2.21.21-v2-beta"
+date-released: 2026-12-21
+license: MIT
+authors:
+  - family-names: "Bhaskar"
+    given-names: "Mayank"
+    alias: "e2sy"
+repository-code: "https://github.com/e2sy/arcode-opensource"
+url: "https://github.com/e2sy/arcode-opensource"
+abstract: >-
+  Arcode is a Windows desktop coding workspace built on Electron around the
+  open-source OpenCode engine. This is the gate-free, open-source release: no
+  license key, no activation server, no trial timer.
+keywords:
+  - electron
+  - desktop-app
+  - opencode
+  - open-source
+  - windows
+  - ai-coding

@@ -1,0 +1,42 @@
+name: Feature request
+description: Suggest an improvement for the app, tooling, or docs
+title: "[feat] "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What is awkward or missing today?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposal
+      description: What should happen instead?
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Desktop app (src/desktop)
+        - Patch tooling (scripts/apply-opensource-patch.mjs)
+        - Build / installer
+        - Docs
+        - CI
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+  - type: checkboxes
+    id: rules
+    attributes:
+      label: Project rules
+      options:
+        - label: This proposal does not add a license gate, activation, or trial timer
+          required: true

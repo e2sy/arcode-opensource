@@ -3,6 +3,28 @@
 All notable changes to Arcode are documented here. Versions follow the
 application's own version scheme (see `app/VERSION`).
 
+## [Unreleased]
+
+### Added
+
+- `scripts/apply-opensource-patch.mjs` flags: `--check` (exit 1 when the
+  bundle still needs patching), `--dry-run` (print planned change set and
+  resulting SHA-256), `--json` (machine-readable output).
+- `scripts/check-repo.mjs` — repository health checks: required files, local
+  markdown links, npm script wiring, forbidden secret material, 100 MB file
+  limit, source bundle gate state, placeholder markers.
+- `scripts/inventory.mjs` — file counts, sizes by area/extension, largest files.
+- Docs: `docs/FAQ.md`, `docs/SOURCE-MAP.md`, `docs/SECURITY-MODEL.md`,
+  `docs/TROUBLESHOOTING.md`.
+- `CONTRIBUTORS.md`, `CITATION.cff`, issue templates, pull request template.
+- CI: patch `--check`, repo checks, inventory output.
+
+### Changed
+
+- Root `package.json` gains `patch:check`, `patch:dry`, `check`, `inventory`
+  scripts.
+- Commit authorship aligned to the repository owner's GitHub account.
+
 ## [2027.2.21.21-v2-beta] — 2026-12-21
 
 Open-source release.

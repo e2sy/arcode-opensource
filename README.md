@@ -13,7 +13,7 @@ No license key. No activation server. No trial timer. Download, run, read the co
 [![CI](https://img.shields.io/github/actions/workflow/status/e2sy/arcode-opensource/ci.yml?label=ci)](https://github.com/e2sy/arcode-opensource/actions/workflows/ci.yml)
 [![Downloads](https://img.shields.io/github/downloads/e2sy/arcode-opensource/total?color=brightgreen)](https://github.com/e2sy/arcode-opensource/releases)
 
-[Download](#download) · [Quick start](#quick-start) · [What changed](#what-changed) · [Build from source](#build-from-source) · [FAQ](#faq)
+[Download](#download) · [Quick start](#quick-start) · [What changed](#what-changed) · [Build from source](#build-from-source) · [FAQ](docs/FAQ.md)
 
 </div>
 
@@ -121,7 +121,14 @@ The dormant licensing class remains in the bundle as unreachable dead code;
 ## Verify it yourself
 
 ```powershell
+# verify the runtime and source trees
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\verify.ps1
+
+# repo health: links, required files, secrets, sizes, gate state
+node scripts\check-repo.mjs
+
+# patch tool self-check: exit 0 when the bundle is already gate-free
+node scripts\apply-opensource-patch.mjs src\desktop --check
 ```
 
 ```
@@ -156,14 +163,18 @@ arcode-opensource/
 │  └─ resources/         CLI engine binary + integrity hash + icons
 ├─ app/                  Staged portable runtime (git-ignored, see below)
 ├─ scripts/
-│  ├─ apply-opensource-patch.mjs   Deterministic gate removal (idempotent)
+│  ├─ apply-opensource-patch.mjs   Deterministic gate removal (--check, --dry-run, --json)
+│  ├─ check-repo.mjs               Repo health checks (links, secrets, sizes, gate state)
+│  ├─ inventory.mjs                Source inventory (counts, sizes, largest files)
 │  ├─ verify.ps1                   Gate/secret/payload verification
 │  ├─ build.ps1                    Stage → patch → verify → installer → archive
 │  └─ package-release.ps1          Portable zip + SHA256SUMS.txt
 ├─ installer/            Inno Setup script
-├─ docs/                 Architecture, building, patching, releasing
+├─ docs/                 Architecture, building, patching, security model, source map, FAQ, troubleshooting, releasing
 ├─ release/              Built installer, zip, checksums (binaries git-ignored)
-└─ .github/workflows/    CI: gate-free source, no secrets, required files
+├─ .github/              CI workflow, issue/PR templates
+├─ CONTRIBUTORS.md       Maintainer and contributor list
+└─ CITATION.cff          Citation metadata
 ```
 
 ### Why `app/` and the release binaries are not in git
@@ -219,9 +230,14 @@ Full details, flags, and troubleshooting: [`docs/BUILDING.md`](docs/BUILDING.md)
 | Launcher | Small .NET Win32 shim (`arcode.exe`) |
 | Packaging | Inno Setup 6 + Windows `tar.exe` |
 
-Deeper detail: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
+Deeper detail: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), and the full
+file map in [`docs/SOURCE-MAP.md`](docs/SOURCE-MAP.md).
 
 ## FAQ
+
+More questions in [`docs/FAQ.md`](docs/FAQ.md). Troubleshooting in
+[`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md). Security model in
+[`docs/SECURITY-MODEL.md`](docs/SECURITY-MODEL.md).
 
 **Do I need a license key?**
 No. There is no key, no activation, no trial, and no phone-home.
@@ -250,11 +266,13 @@ Yes — see [`CONTRIBUTING.md`](CONTRIBUTING.md). Keep `scripts/verify.ps1` gree
 
 ## Contributing
 
-- Bug reports and feature ideas: open an issue.
-- Pull requests: one topic each, with `verify.ps1` output in the description.
+- Bug reports and feature ideas: open an issue using the templates in `.github/ISSUE_TEMPLATE/`.
+- Pull requests: one topic each; the PR template asks for the verification output.
 - Security issues: private advisory, see [`SECURITY.md`](SECURITY.md).
+- Maintainer and contributor list: [`CONTRIBUTORS.md`](CONTRIBUTORS.md).
 
-Please read the [Code of Conduct](CODE_OF_CONDUCT.md) first.
+Please read the [Code of Conduct](CODE_OF_CONDUCT.md) and
+[`CONTRIBUTING.md`](CONTRIBUTING.md) first.
 
 ## License
 
