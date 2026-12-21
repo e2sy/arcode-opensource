@@ -1,0 +1,163 @@
+#!/usr/bin/env node
+// Repository health checks for Arcode Open Source.
+//
+// Works on a clone without the portable runtime (app/ is git-ignored), so it
+// only inspects tracked/content files:
+//   - required repo files exist
+//   - README local links resolve
+//   - root package.json scripts point at existing scripts
+//   - no private keys, license databases, or license-server material
+//   - no tracked file exceeds GitHub's 100 MB limit
+//   - source bundle (if present) is patched and gate-free
+//
+// Usage:
+//   node scripts/check-repo.mjs [--root <dir>] [--json]
+//
+// Exit codes: 0 all checks pass, 1 any failure, 2 usage error.
+
+import fs from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const FORBIDDEN_NAMES = new Set([
+  'private.pem', 'public.pem', 'server-key.pem', 'server-cert.pem',
+  'licenses.json', 'license.json',
+])
+const FORBIDDEN_DIRS = new Set(['license-server'])
+const MAX_BYTES = 100 * 1024 * 1024
+const SKIP_DIRS = new Set(['.git', 'node_modules', 'app'])
+const TEXT_EXT = new Set(['.md', '.js', '.mjs', '.cjs', '.json', '.yml', '.yaml', '.ps1', '.iss', '.txt'])
+
+const REQUIRED = [
+  'README.md', 'LICENSE', 'CONTRIBUTING.md', 'CODE_OF_CONDUCT.md',
+  'SECURITY.md', 'CHANGELOG.md', 'THIRD_PARTY_NOTICES.md', 'package.json',
+  'scripts/apply-opensource-patch.mjs', 'scripts/check-repo.mjs',
+  'scripts/build.ps1', 'scripts/verify.ps1', 'scripts/package-release.ps1',
+  'installer/arcode-opensource.iss',
+  'docs/ARCHITECTURE.md', 'docs/BUILDING.md', 'docs/PATCHING.md', 'docs/RELEASING.md',
+  'src/desktop/package.json', 'src/desktop/out/main/index.js',
+  'src/desktop/out/preload/index.cjs', 'src/desktop/out/renderer/index.html',
+  '.github/workflows/ci.yml',
+]
+
+const args = process.argv.slice(2)
+let root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+let json = false
+for (let i = 0; i < args.length; i++) {
+  if (args[i] === '--root' && args[i + 1]) { root = path.resolve(args[++i]) }
+  else if (args[i] === '--json') { json = true }
+  else if (args[i] === '--help' || args[i] === '-h') {
+    console.log('usage: node scripts/check-repo.mjs [--root <dir>] [--json]')
+    process.exit(0)
+  } else { console.error('unknown argument: ' + args[i]); process.exit(2) }
+}
+
+const results = []
+function check(id, ok, detail) { results.push({ id, ok, detail }) }
+
+function walk(dir, out = []) {
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (entry.isDirectory()) {
+      if (SKIP_DIRS.has(entry.name)) continue
+      walk(path.join(dir, entry.name), out)
+    } else if (entry.isFile()) {
+      out.push(path.join(dir, entry.name))
+    }
+  }
+  return out
+}
+
+const files = walk(root)
+const rel = (abs) => path.relative(root, abs).split(path.sep).join('/')
+
+// 1. Required files
+const missing = REQUIRED.filter((f) => !fs.existsSync(path.join(root, f)))
+check('required-files', missing.length === 0, missing.length ? 'missing: ' + missing.join(', ') : `${REQUIRED.length} required files present`)
+
+// 2. Local markdown links in README and docs
+const broken = []
+for (const abs of files) {
+  if (!abs.endsWith('.md')) continue
+  const text = fs.readFileSync(abs, 'utf8')
+  const dir = path.dirname(abs)
+  const links = [...text.matchAll(/\]\(([^)\s]+)\)/g)].map((m) => m[1])
+  for (const link of links) {
+    if (/^(https?:|mailto:|#)/.test(link)) continue
+    const clean = link.split('#')[0]
+    if (!clean) continue
+    const target = path.resolve(dir, decodeURIComponent(clean))
+    if (!fs.existsSync(target)) broken.push(`${rel(abs)} -> ${link}`)
+  }
+}
+check('local-links', broken.length === 0, broken.length ? 'broken: ' + broken.join('; ') : 'all local markdown links resolve')
+
+// 3. Root package.json scripts point at existing files
+try {
+  const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'))
+  const scriptFiles = Object.values(pkg.scripts ?? {})
+    .map((cmd) => (cmd.match(/scripts[\\/][\w.-]+/g) ?? []))
+    .flat()
+    .map((p) => p.replace(/\\/g, '/'))
+  const missingTargets = [...new Set(scriptFiles)].filter((p) => !fs.existsSync(path.join(root, p)))
+  check('npm-scripts', missingTargets.length === 0, missingTargets.length ? 'missing: ' + missingTargets.join(', ') : `${Object.keys(pkg.scripts ?? {}).length} scripts wired`)
+} catch (err) {
+  check('npm-scripts', false, 'package.json unreadable: ' + err.message)
+}
+
+// 4. Forbidden material
+const forbidden = files.filter((abs) => {
+  const name = path.basename(abs)
+  if (FORBIDDEN_NAMES.has(name)) return true
+  const parts = abs.split(path.sep)
+  return parts.some((p) => FORBIDDEN_DIRS.has(p))
+})
+check('no-secrets', forbidden.length === 0, forbidden.length ? 'forbidden: ' + forbidden.map(rel).join(', ') : 'no keys, license DB, or license-server material')
+
+// 5. File size limit (git-ignored release artifacts are distributed via GitHub
+//    Releases, not committed, so they do not count against the cap)
+const isReleaseArtifact = (abs) => {
+  const r = rel(abs)
+  return r.startsWith('release/') && (r.endsWith('.exe') || r.endsWith('.zip'))
+}
+const huge = files.filter((abs) => !isReleaseArtifact(abs) && fs.statSync(abs).size > MAX_BYTES)
+check('file-size', huge.length === 0, huge.length ? 'over 100 MB: ' + huge.map(rel).join(', ') : 'no tracked file over 100 MB')
+
+// 6. Source bundle gate state
+const mainSrc = path.join(root, 'src', 'desktop', 'out', 'main', 'index.js')
+if (fs.existsSync(mainSrc)) {
+  const text = fs.readFileSync(mainSrc, 'utf8')
+  const gateFree =
+    text.includes('async function Wt(e={}){return;') &&
+    !text.includes('async function Wt(e={}){if(') &&
+    !text.includes('startsWith(`2027.`)') &&
+    text.includes('arcode-open-source: no license gate')
+  check('source-gate-free', gateFree, gateFree ? 'src/desktop main bundle is gate-free' : 'src/desktop main bundle is NOT gate-free')
+} else {
+  check('source-gate-free', false, 'src/desktop/out/main/index.js missing')
+}
+
+// 7. Docs sanity: no placeholder markers left behind in our own files.
+//    Bundled third-party assets under src/desktop/out/renderer/assets and
+//    src/desktop/resources are excluded (their vendored grammars contain
+//    TODO/FIXME markers upstream).
+const placeholders = []
+for (const abs of files) {
+  if (!TEXT_EXT.has(path.extname(abs).toLowerCase())) continue
+  const r = rel(abs)
+  if (r === 'scripts/check-repo.mjs') continue
+  if (r.startsWith('src/desktop/out/renderer/') || r.startsWith('src/desktop/resources/')) continue
+  const text = fs.readFileSync(abs, 'utf8')
+  for (const marker of ['TODO', 'FIXME', 'TBD', 'XXX']) {
+    if (new RegExp(`\\b${marker}\\b`).test(text)) placeholders.push(`${r}: ${marker}`)
+  }
+}
+check('no-placeholders', placeholders.length === 0, placeholders.length ? placeholders.join('; ') : 'no TODO/FIXME/TBD/XXX markers in project files')
+
+const failed = results.filter((r) => !r.ok)
+if (json) {
+  console.log(JSON.stringify({ ok: failed.length === 0, root, checks: results }, null, 2))
+} else {
+  for (const r of results) console.log(`  [${r.ok ? 'ok' : 'FAIL'}] ${r.id}: ${r.detail}`)
+  console.log(failed.length === 0 ? 'REPO CHECK: PASS' : `REPO CHECK: FAIL (${failed.length} checks)`)
+}
+process.exit(failed.length === 0 ? 0 : 1)

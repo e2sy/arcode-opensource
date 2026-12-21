@@ -6,6 +6,10 @@
   "license": "MIT",
   "scripts": {
     "patch": "node scripts/apply-opensource-patch.mjs app",
+    "patch:check": "node scripts/apply-opensource-patch.mjs src/desktop --check",
+    "patch:dry": "node scripts/apply-opensource-patch.mjs src/desktop --dry-run",
+    "check": "node scripts/check-repo.mjs",
+    "inventory": "node scripts/inventory.mjs",
     "verify": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify.ps1",
     "build": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build.ps1",
     "release:archive": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package-release.ps1"
