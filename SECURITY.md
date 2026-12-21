@@ -21,4 +21,4 @@ scripts, installer script, and shipped dependencies.
 
 This repository intentionally contains **no** signing keys, no license-server
 code, no license database, and no customer records. If you find any of those in
-the tree, treat it as a security bug and report it immediately.
+the tree, treat it as a security bug and report it immediately..
