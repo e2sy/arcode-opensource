@@ -166,6 +166,40 @@ Offline machines: drop a Linux build at `vendor/opencode-cli-linux-x64` (or
 also seeds the binary from an `opencode` already on `PATH`, and
 `installer/linux/install.sh` resolves it into an installed tree.
 
+### Engine CLI contract
+
+The shell starts its backend with `opencode serve --service` and waits for a
+`service.json` registration. That contract belongs to the fork CLI. The
+published npm build (`opencode-linux-<arch>`, currently 1.19.6) has plain
+`serve` only: handed `--service` it prints its help text and exits 1, and the
+window reports `Server process exited with code 1` / `Desktop IPC handler
+failed`.
+
+`scripts/apply-opensource-patch.mjs` detects which CLI sits in
+`desktop-pkg/resources/` and swaps the service chunk for
+`packaging/stock-engine-service.js` when the flag is absent:
+
+| Engine in `resources/` | Result |
+| --- | --- |
+| accepts `--service` | fork client kept untouched |
+| no `--service` (npm build) | shim installed: plain `serve --hostname 127.0.0.1 --port 0`, URL read from stdout, recorded in `service.json` |
+| absent | shim state reported as `no-engine`; run `scripts/fetch-engine.mjs` |
+
+The shim keeps the module surface the shell imports (`Service`, `discover`,
+`ensure`, `stop`, `headers`, `fallback`) and drops three fork-only features:
+service takeover between versions, persistent PTY handoff, and the
+`/api/info` health probe. Reuse is by pid + reachability instead.
+
+```bash
+node scripts/apply-opensource-patch.mjs build/linux/arcode            # detect + install
+node scripts/apply-opensource-patch.mjs build/linux/arcode --check    # report only
+node scripts/test-service-shim.mjs                                    # detection + spawn/stop
+```
+
+`verify-linux.sh` asserts the pairing: a stock engine must carry the shim, and
+a fork engine must keep the fork client. A mismatch fails the build instead of
+shipping a window that cannot start a session.
+
 ## Native modules
 
 `@lydell/node-pty` and `ffi-rs` are native. They are compiled against the
@@ -190,4 +224,6 @@ If `node-pty` fails to build, install `make`, `g++`, and `python3` and re-run.
 | Window has no title bar (Wayland) | `ARCODE_OZONE_PLATFORM=x11 ./arcode` |
 | `libfuse.so.2` missing (AppImage) | install `libfuse2t64` (Ubuntu 24.04) or `fuse2`, or use the tar.gz |
 | `node-pty` build error | install `build-essential` / `gcc-c++`, clear `node_modules`, rebuild |
+| `Server process exited with code 1` + CLI help text | engine is the npm build without `--service`; re-run `node scripts/apply-opensource-patch.mjs build/linux/arcode`, then `bash scripts/verify-linux.sh --app build/linux/arcode` |
+| `Desktop IPC handler failed` on a tree built before the shim | same repair as above, or rebuild with `scripts/build-linux.sh` |
 | Launcher prints `application directory not found` | run the staged `build/linux/arcode/arcode`, not a copied launcher |

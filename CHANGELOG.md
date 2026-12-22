@@ -45,6 +45,27 @@ application's own version scheme (see `app/VERSION`).
 
 ### Fixed
 
+- **Linux: `Server process exited with code 1` / `Desktop IPC handler failed`**
+  (issue #5). The shell starts its backend with `opencode serve --service` and
+  expects a `service.json` registration; the published npm engine
+  (`opencode-linux-<arch>`) has plain `serve` only and exits 1 with its help
+  text when handed the flag.
+  - `scripts/apply-opensource-patch.mjs` now inspects the engine in
+    `desktop-pkg/resources/` and swaps the service chunk for
+    `packaging/stock-engine-service.js` when `--service` is absent: plain
+    `serve --hostname 127.0.0.1 --port 0`, listening URL read from stdout,
+    recorded in the same `service.json` shape the shell reads.
+  - A fork engine keeps the original client, so the Windows tree is unchanged.
+  - `scripts/test-service-shim.mjs` covers detection, idempotence, discovery
+    (dead pid, unreachable URL, live service) and spawn/stop against a stub
+    engine; wired into `linux.yml`.
+  - `scripts/verify-linux.sh` asserts the engine/chunk pairing and fails on a
+    mismatch.
+  - `docs/BUILDING-LINUX.md` gains an "Engine CLI contract" section plus two
+    troubleshooting rows; README FAQ entry added.
+
+### Fixed
+
 ### Fixed
 
 - **Linux: `spawn .../resources/opencode-cli ENOENT`** (issue #3). The Linux

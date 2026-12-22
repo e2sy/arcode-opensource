@@ -56,6 +56,9 @@ jobs:
       - name: Verify the source tree (Linux rules)
         run: bash scripts/verify-linux.sh
 
+      - name: Service shim (stock engine contract)
+        run: node scripts/test-service-shim.mjs
+
       - name: Source inventory
         run: node scripts/inventory.mjs --top 5
 

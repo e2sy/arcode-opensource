@@ -354,6 +354,20 @@ themes and CLI are.
 staged. Run `node scripts/fetch-engine.mjs --target <tree>/desktop-pkg/resources`,
 or rebuild with `scripts/build-linux.sh`. Fixed in issue #3.
 
+**Linux says `Server process exited with code 1` and prints CLI help?** The tree
+carries the npm engine, which has plain `serve` and no `--service` flag, while
+the shell's service client asks for the fork contract. The patcher detects that
+and installs `packaging/stock-engine-service.js` in place of the service chunk:
+
+```bash
+node scripts/apply-opensource-patch.mjs ~/.local/lib/arcode
+bash scripts/verify-linux.sh --app ~/.local/lib/arcode
+```
+
+A fork engine keeps the original client; a stock engine gets the shim. See
+[`docs/BUILDING-LINUX.md`](docs/BUILDING-LINUX.md#engine-cli-contract). Fixed in
+issue #5.
+
 ## Contributing
 
 - Bugs and ideas: issues, using the templates in `.github/ISSUE_TEMPLATE/`.

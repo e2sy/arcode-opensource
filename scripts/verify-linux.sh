@@ -160,6 +160,34 @@ if [ -n "$app" ]; then
         fail 'engine version file missing: desktop-pkg/resources/opencode-cli.version'
     fi
 
+    section 'Engine service contract'
+    if [ ! -f "$engine" ]; then
+        skip 'engine missing; service contract check skipped'
+    else
+        shim_source=$repo/packaging/stock-engine-service.js
+        if [ -f "$shim_source" ] && grep -q 'stock-engine service shim' "$shim_source"; then
+            pass 'service shim source present'
+        else
+            fail 'missing packaging/stock-engine-service.js'
+        fi
+        service_chunk=$(find "$app/desktop-pkg/out/main" -maxdepth 1 -name 'service-*.js' -type f 2>/dev/null | head -n 1)
+        if [ -z "$service_chunk" ]; then
+            fail 'service chunk missing: desktop-pkg/out/main/service-*.js'
+        elif grep -aq -- '--service' "$engine"; then
+            if grep -q 'serve`,`--service`' "$service_chunk"; then
+                pass 'engine accepts --service; fork service client kept'
+            else
+                fail 'engine accepts --service but the chunk was replaced with the stock shim'
+            fi
+        else
+            if grep -q 'stock-engine service shim' "$service_chunk"; then
+                pass 'stock engine; service chunk carries the shim'
+            else
+                fail 'stock engine without the service shim; sessions fail with "Server process exited with code 1"'
+            fi
+        fi
+    fi
+
     section 'Source parity'
     if [ -f "$app_main" ] && [ -f "$src_main" ]; then
         app_sha=$(sha "$app_main")
