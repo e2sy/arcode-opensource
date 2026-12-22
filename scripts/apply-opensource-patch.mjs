@@ -32,6 +32,8 @@ const DESKTOP_MARKER = path.join('out', 'main', 'index.js')
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const SHIM_SOURCE = path.join(REPO_ROOT, 'packaging', 'stock-engine-service.js')
 const SHIM_MARKER = 'arcode-open-source: stock-engine service shim'
+const BRIDGE_SOURCE = path.join(REPO_ROOT, 'packaging', 'egress-bridge.mjs')
+const BRIDGE_MARKER = 'arcode-open-source: local egress bridge'
 const SERVICE_FLAG = '--service'
 
 // --- anchors -----------------------------------------------------------------
@@ -148,6 +150,18 @@ function engineSupportsServiceFlag(enginePath) {
   }
 }
 
+function bridgePath(mainPath) {
+  return path.join(packageRoot(mainPath), 'resources', 'egress-bridge.mjs')
+}
+
+function bridgeState(mainPath) {
+  const target = bridgePath(mainPath)
+  if (!fs.existsSync(target)) return { state: 'missing', target }
+  const current = fs.readFileSync(target, 'utf8')
+  if (!current.includes(BRIDGE_MARKER)) return { state: 'stale', target }
+  return { state: 'present', target, bytes: Buffer.byteLength(current, 'utf8') }
+}
+
 function shimState(mainPath) {
   const pkgRoot = packageRoot(mainPath)
   const chunk = findServiceChunk(mainPath)
@@ -156,8 +170,27 @@ function shimState(mainPath) {
   const current = fs.readFileSync(chunk, 'utf8')
   if (current.includes(SHIM_MARKER)) return { state: 'present', chunk, engine }
   if (!engine) return { state: 'no-engine', chunk, engine }
-  const capable = engineSupportsServiceFlag(engine)
-  return { state: capable ? 'not-needed' : 'needed', chunk, engine, capable }
+  // The bridge answers the /_arcodeapp/egress* routes for both engine
+  // prefixes, so the service shim is installed regardless of --service.
+  return { state: 'needed', chunk, engine, capable: engineSupportsServiceFlag(engine) }
+}
+
+function installBridge(mainPath, flags) {
+  const info = bridgeState(mainPath)
+  const source = fs.readFileSync(BRIDGE_SOURCE, 'utf8')
+  if (!source.includes(BRIDGE_MARKER)) {
+    throw new Error(`bridge source is missing its marker: ${BRIDGE_SOURCE}`)
+  }
+  const syntax = syntaxCheck(source, mainPath)
+  if (syntax) throw new Error(`bridge fails node --check: ${syntax}`)
+  if (info.state === 'present' && info.bytes === Buffer.byteLength(source, 'utf8')) {
+    return { ...info, applied: false }
+  }
+  if (!flags.dryRun) {
+    fs.mkdirSync(path.dirname(info.target), { recursive: true })
+    fs.writeFileSync(info.target, source, 'utf8')
+  }
+  return { ...info, state: info.state === 'present' ? 'updated' : 'installed', applied: !flags.dryRun, bytes: Buffer.byteLength(source, 'utf8') }
 }
 
 function installShim(mainPath, flags) {
@@ -171,6 +204,12 @@ function installShim(mainPath, flags) {
   if (syntax) throw new Error(`shim fails node --check: ${syntax}`)
   if (!flags.dryRun) fs.writeFileSync(info.chunk, source, 'utf8')
   return { ...info, applied: !flags.dryRun, bytes: Buffer.byteLength(source, 'utf8') }
+}
+
+function installService(mainPath, flags) {
+  const shim = installShim(mainPath, flags)
+  const bridge = installBridge(mainPath, flags)
+  return { shim, bridge }
 }
 
 // --- core patch --------------------------------------------------------------
@@ -256,9 +295,12 @@ const beforeBytes = Buffer.byteLength(source, 'utf8')
 if (isPatched(source)) {
   const problems = postCheck(source)
   let shim = null
+  let bridge = null
   let shimError = null
   try {
-    shim = installShim(mainPath, flags)
+    const installed = installService(mainPath, flags)
+    shim = installed.shim
+    bridge = installed.bridge
   } catch (err) {
     shimError = err.message
   }
@@ -273,6 +315,7 @@ if (isPatched(source)) {
     problems,
     syntaxError,
     serviceShim: shim,
+    egressBridge: bridge,
     shimError,
   }
   emit(payload, [
@@ -282,6 +325,7 @@ if (isPatched(source)) {
     ...(syntaxError ? ['syntax: ' + syntaxError] : []),
     ...(shimError ? ['service shim: ' + shimError] : []),
     ...(shim ? ['service shim: ' + shim.state + (shim.applied ? ' (installed)' : '')] : []),
+    ...(bridge ? ['egress bridge: ' + bridge.state + (bridge.applied ? ' (installed)' : '')] : []),
   ])
   process.exit(ok ? 0 : 1)
 }
@@ -291,7 +335,9 @@ if (flags.check) {
   let planned = null
   try { planned = plan(source) } catch (err) { planned = { error: err.message } }
   let shim = null
+  let bridge = null
   try { shim = shimState(mainPath) } catch (err) { shim = { state: 'error', error: err.message } }
+  try { bridge = bridgeState(mainPath) } catch (err) { bridge = { state: 'error', error: err.message } }
   const payload = {
     ok: false,
     state: planned.error ? 'anchor-error' : 'needs-patch',
@@ -301,6 +347,7 @@ if (flags.check) {
     error: planned.error ?? null,
     changes: planned.changes ?? [],
     serviceShim: shim,
+    egressBridge: bridge,
   }
   emit(payload, [
     planned.error
@@ -308,6 +355,7 @@ if (flags.check) {
       : 'patch needed: ' + mainPath + ' (' + planned.changes.length + ' changes)',
     ...(planned.changes ?? []).map((c) => `  - ${c.id}: ${c.description}`),
     ...(shim ? ['service shim: ' + shim.state] : []),
+    ...(bridge ? ['egress bridge: ' + bridge.state] : []),
   ])
   process.exit(1)
 }
@@ -325,7 +373,14 @@ try {
 
 if (flags.dryRun) {
   let shim = null
-  try { shim = installShim(mainPath, flags) } catch (err) { shim = { state: 'error', error: err.message } }
+  let bridge = null
+  try {
+    const installed = installService(mainPath, flags)
+    shim = installed.shim
+    bridge = installed.bridge
+  } catch (err) {
+    shim = { state: 'error', error: err.message }
+  }
   const payload = {
     ok: true,
     state: 'dry-run',
@@ -336,6 +391,7 @@ if (flags.dryRun) {
     sha256After: sha256(planned.source),
     changes: planned.changes,
     serviceShim: shim,
+    egressBridge: bridge,
   }
   emit(payload, [
     'dry run: ' + mainPath,
@@ -343,6 +399,7 @@ if (flags.dryRun) {
     'sha256 after: ' + payload.sha256After,
     ...planned.changes.map((c) => `  - ${c.id}: ${c.description} (x${c.occurrences})`),
     ...(shim ? ['service shim: ' + shim.state] : []),
+    ...(bridge ? ['egress bridge: ' + bridge.state] : []),
   ])
   process.exit(0)
 }
@@ -370,9 +427,12 @@ const afterBytes = Buffer.byteLength(planned.source, 'utf8')
 const afterHash = sha256(planned.source)
 
 let shim = null
+let bridge = null
 let shimError = null
 try {
-  shim = installShim(mainPath, flags)
+  const installed = installService(mainPath, flags)
+  shim = installed.shim
+  bridge = installed.bridge
 } catch (err) {
   shimError = err.message
 }
@@ -388,6 +448,7 @@ emit(
     sha256After: afterHash,
     changes: planned.changes,
     serviceShim: shim,
+    egressBridge: bridge,
     shimError,
   },
   [
@@ -397,6 +458,7 @@ emit(
     'sha256: ' + afterHash,
     ...(shimError ? ['service shim: ' + shimError] : []),
     ...(shim ? ['service shim: ' + shim.state + (shim.applied ? ' (installed)' : '')] : []),
+    ...(bridge ? ['egress bridge: ' + bridge.state + (bridge.applied ? ' (installed)' : '')] : []),
   ]
 )
 process.exit(shimError ? 1 : 0)

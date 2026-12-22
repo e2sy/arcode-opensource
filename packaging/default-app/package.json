@@ -1,0 +1,9 @@
+{
+  "name": "arcode-default-app",
+  "productName": "Arcode",
+  "version": "1.0.0",
+  "description": "Launches the Arcode tree when the Electron runtime is started without an app path",
+  "main": "index.js",
+  "private": true,
+  "license": "MIT"
+}

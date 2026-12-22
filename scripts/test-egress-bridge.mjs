@@ -1,0 +1,194 @@
+#!/usr/bin/env node
+// Checks the local egress bridge end to end on any platform.
+//
+//   1. spawn a stub engine that speaks `serve --hostname ... --port 0`
+//   2. spawn packaging/egress-bridge.mjs in front of it with a temp state file
+//   3. assert both /_arcodeapp/egress* and /_olliecode/egress* are answered
+//   4. assert /egress/config and /egress/probe persist state to arcode-egress.json
+//   5. assert unrelated requests (including SSE) are proxied to the engine
+//   6. stop the bridge and confirm the stub engine is reaped
+//
+// Usage: node scripts/test-egress-bridge.mjs [--json]
+// Exit codes: 0 pass, 1 failure, 2 usage error.
+
+import fs from 'node:fs'
+import fsp from 'node:fs/promises'
+import http from 'node:http'
+import os from 'node:os'
+import path from 'node:path'
+import { spawn } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
+
+const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+const BRIDGE = path.join(repo, 'packaging', 'egress-bridge.mjs')
+const SHIM = path.join(repo, 'packaging', 'stock-engine-service.js')
+const json = process.argv.includes('--json')
+const results = []
+
+function assert(condition, message) {
+  if (!condition) throw new Error(message)
+}
+
+async function check(name, fn) {
+  try {
+    const detail = await fn()
+    results.push({ name, ok: true, detail: detail ?? 'ok' })
+    if (!json) console.log(`  [ok]   ${name}${detail ? ` (${detail})` : ''}`)
+  } catch (err) {
+    results.push({ name, ok: false, detail: err.message })
+    if (!json) console.log(`  [fail] ${name}: ${err.message}`)
+  }
+}
+
+function killTree(pid) {
+  try {
+    if (process.platform === 'win32') {
+      spawn('taskkill', ['/pid', String(pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' }).unref()
+    } else {
+      process.kill(pid, 'SIGTERM')
+    }
+  } catch {}
+}
+
+function alive(pid) {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch {
+    return false
+  }
+}
+
+function waitForLine(child, pattern, timeoutMs = 20000) {
+  return new Promise((resolve, reject) => {
+    let tail = ''
+    const timer = setTimeout(() => reject(new Error(`timed out waiting for ${pattern}; tail=${tail.slice(-300)}`)), timeoutMs)
+    const onData = (chunk) => {
+      tail += chunk.toString('utf8')
+      const match = pattern.exec(tail)
+      if (match) {
+        clearTimeout(timer)
+        child.stdout.off('data', onData)
+        child.stderr.off('data', onData)
+        resolve(match[1] ?? tail.trim())
+      }
+    }
+    child.stdout.on('data', onData)
+    child.stderr.on('data', onData)
+    child.once('close', (code) => {
+      clearTimeout(timer)
+      reject(new Error(`process exited ${code} before match; tail=${tail.slice(-300)}`))
+    })
+  })
+}
+
+if (!json) console.log('== Egress bridge')
+
+const root = await fsp.mkdtemp(path.join(os.tmpdir(), 'arcode-egress-test-'))
+
+await check('shim and bridge sources carry their markers', () => {
+  assert(fs.readFileSync(BRIDGE, 'utf8').includes('arcode-open-source: local egress bridge'), 'bridge marker missing')
+  assert(fs.readFileSync(SHIM, 'utf8').includes('arcode-open-source: stock-engine service shim'), 'shim marker missing')
+  return 'markers present'
+})
+
+const stub = path.join(root, 'stub-engine.mjs')
+await fsp.writeFile(stub, [
+  "import http from 'node:http'",
+  "const args = process.argv.slice(2)",
+  "if (!args.includes('serve')) process.exit(1)",
+  "if (args.includes('--service')) process.exit(1)",
+  "const idx = args.indexOf('--port')",
+  "const port = idx === -1 ? 0 : Number(args[idx + 1])",
+  "http.createServer((req, res) => {",
+  "  if (req.url === '/api/ping') { res.writeHead(200, {'content-type':'text/plain'}); res.end('pong'); return }",
+  "  if (req.url === '/api/stream') { res.writeHead(200, {'content-type':'text/event-stream'}); res.write('data: ok\\n\\n'); res.end(); return }",
+  "  res.writeHead(200, {'content-type':'application/json'}); res.end(JSON.stringify({engine:true,url:req.url}))",
+  "}).listen(port, '127.0.0.1', () => console.log('stub listening on http://127.0.0.1:' + server.address().port))",
+].join('\n').replace("http.createServer", "const server = http.createServer"), 'utf8')
+
+const stateFile = path.join(root, 'service.json')
+let bridgeChild = null
+let bridgeUrl = null
+
+const engineLauncher = process.platform === 'win32'
+  ? path.join(root, 'stub-engine.cmd')
+  : stub
+if (process.platform === 'win32') {
+  await fsp.writeFile(engineLauncher, `@echo off\r\n"${process.execPath}" "${stub}" %*\r\n`, 'utf8')
+}
+
+await check('bridge starts in front of the stub engine', async () => {
+  bridgeChild = spawn(process.execPath, [BRIDGE, '--engine', engineLauncher, '--state', stateFile], {
+    windowsHide: true,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+  const line = await waitForLine(bridgeChild, /listening on (http:\/\/[^\s]+)/)
+  bridgeUrl = line.replace(/[.,;]+$/, '')
+  assert(alive(bridgeChild.pid), 'bridge died after listening')
+  return bridgeUrl
+})
+
+await check('both egress prefixes return config, state and capabilities', async () => {
+  for (const prefix of ['/_arcodeapp/egress', '/_olliecode/egress']) {
+    const response = await fetch(bridgeUrl + prefix)
+    assert(response.status === 200, `${prefix} returned ${response.status}`)
+    const body = await response.json()
+    assert(body.config && body.state && body.capabilities, `${prefix} payload incomplete`)
+    assert(body.config.autoRotateOnLimit === true, `${prefix} missing default config`)
+  }
+  return '2 prefixes answered'
+})
+
+await check('config POST persists arcode-egress.json', async () => {
+  const response = await fetch(bridgeUrl + '/_arcodeapp/egress/config', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ enabled: true, activeMethod: 'tor', autoRotateOnLimit: false }),
+  })
+  assert(response.status === 200, `config status ${response.status}`)
+  const body = await response.json()
+  assert(body.config.activeMethod === 'tor', 'config not echoed')
+  await fsp.access(path.join(root, 'arcode-egress.json'))
+  return 'state file written'
+})
+
+await check('engine requests and SSE streams are proxied', async () => {
+  const ping = await fetch(bridgeUrl + '/api/ping')
+  assert(ping.status === 200 && (await ping.text()) === 'pong', 'proxy /api/ping failed')
+  const stream = await fetch(bridgeUrl + '/api/stream')
+  assert(stream.status === 200 && (await stream.text()).includes('data: ok'), 'proxy SSE failed')
+  return 'HTTP + SSE proxied'
+})
+
+await check('unknown egress route returns structured error, not HTML 404', async () => {
+  const response = await fetch(bridgeUrl + '/_arcodeapp/egress/nonexistent', { method: 'POST' })
+  assert(response.status === 404, `status ${response.status}`)
+  const body = await response.json()
+  assert(typeof body.error === 'string', 'missing error message')
+  return body.error
+})
+
+await check('stopping the bridge reaps the engine', async () => {
+  assert(bridgeChild?.pid > 0, 'bridge pid missing')
+  const pid = bridgeChild.pid
+  killTree(pid)
+  let stopped = false
+  for (let i = 0; i < 60; i += 1) {
+    if (!alive(pid)) { stopped = true; break }
+    await new Promise((r) => setTimeout(r, 100))
+  }
+  assert(stopped, `bridge pid ${pid} still alive`)
+  return `pid ${pid} reaped`
+})
+
+await fsp.rm(root, { recursive: true, force: true }).catch(() => undefined)
+
+const failed = results.filter((r) => !r.ok)
+if (json) {
+  console.log(JSON.stringify({ ok: failed.length === 0, checks: results }, null, 2))
+} else {
+  console.log('')
+  console.log(failed.length === 0 ? 'EGRESS BRIDGE: PASS' : `EGRESS BRIDGE: FAIL (${failed.length})`)
+}
+process.exit(failed.length === 0 ? 0 : 1)

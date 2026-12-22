@@ -1,0 +1,1065 @@
+// arcode-open-source: local egress bridge
+//
+// The stock OpenCode CLI serves the /api/* surface the renderer uses for chat,
+// but it has no /_arcodeapp/egress* routes. The renderer's Usage Shield calls
+// those routes and gets HTTP 404 on both prefixes, leaving the dialog stuck on
+// "Loading egress state...".
+//
+// This bridge sits in front of the engine on a single loopback port:
+//   - /_arcodeapp/egress* and /_olliecode/egress* are answered here
+//   - every other request (including SSE streams) is proxied to the engine
+//
+// It also owns the IP rotation methods: Cloudflare WARP (WireGuard-first with
+// proxy-mode recovery for the "Connecting... 26%" / MASQUE failure), bundled
+// Tor, bundled WireGuard (wireproxy), HTTP/SOCKS5 proxy pools, Cloudflare
+// Worker relays, SSH dynamic tunnels, and an auto failover chain.
+//
+// Zero dependencies. Runs under Node 22+ or Electron with ELECTRON_RUN_AS_NODE=1.
+// Usage:
+//   node packaging/egress-bridge.mjs --engine <path> --state <service.json>
+
+import http from 'node:http'
+import net from 'node:net'
+import fs from 'node:fs'
+import fsp from 'node:fs/promises'
+import path from 'node:path'
+import os from 'node:os'
+import crypto from 'node:crypto'
+import { spawn } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
+
+const BRIDGE_MARKER = 'arcode-open-source: local egress bridge'
+const TRACE_URL = 'https://www.cloudflare.com/cdn-cgi/trace'
+const WARP_INSTALL_URL = 'https://one.dash.cloudflare.com/'
+const REQUEST_TIMEOUT_MS = 30000
+const ROTATE_TIMEOUT_MS = 45000
+const TRACE_TIMEOUT_MS = 8000
+const STATE_SAVE_DEBOUNCE_MS = 250
+const MAX_HISTORY = 40
+const MAX_BURNT = 200
+
+const METHODS = [
+  'auto',
+  'cloudflare-warp',
+  'wireguard',
+  'ssh-tunnel',
+  'cloudflare-worker',
+  'proxy-pool',
+  'tor',
+  'direct',
+]
+
+function defaultConfig() {
+  return {
+    enabled: true,
+    mode: 'auto',
+    activeMethod: 'auto',
+    autoRotateOnLimit: true,
+    autoResumeOnRotate: true,
+    chainProxiesViaWarp: false,
+    warpRotateMode: 'tunnel',
+    failoverOrder: [
+      'cloudflare-warp',
+      'wireguard',
+      'tor',
+      'proxy-pool',
+      'cloudflare-worker',
+      'ssh-tunnel',
+    ],
+    targetHostScope: 'metered',
+    customHosts: [],
+    maxRotations: 20,
+    rotationIntervalSec: 30,
+    cloudflareWorkers: [],
+    activeWorkerIndex: 0,
+    wireguardProfiles: [],
+    sshTunnels: [],
+    proxies: [],
+    activeProxyIndex: 0,
+    autoHarvest: false,
+    harvestSources: [],
+  }
+}
+
+function defaultState() {
+  return {
+    rotating: false,
+    currentIp: null,
+    currentColo: null,
+    currentCountry: null,
+    lastIp: null,
+    lastColo: null,
+    lastCountry: null,
+    lastProbeAt: 0,
+    lastProbeLatencyMs: 0,
+    lastStatus: 'idle',
+    lastError: null,
+    rotationsLastHour: [],
+    burntIps: [],
+    history: [],
+  }
+}
+
+function parseArgs(argv) {
+  const opts = {}
+  for (let i = 0; i < argv.length; i += 1) {
+    const flag = argv[i]
+    if (flag === '--engine' || flag === '--state' || flag === '--port' || flag === '--host') {
+      opts[flag.slice(2)] = argv[++i]
+    }
+  }
+  return opts
+}
+
+function repoRoot() {
+  return path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+}
+
+function configPath(serviceFile) {
+  return path.join(path.dirname(serviceFile ?? path.join(os.homedir(), '.local', 'state', 'opencode', 'service.json')), 'arcode-egress.json')
+}
+
+function run(command, args, opts = {}) {
+  return new Promise((resolve) => {
+    const timeout = opts.timeout ?? REQUEST_TIMEOUT_MS
+    let child
+    try {
+      child = spawn(command, args, {
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: { ...process.env, ...(opts.env ?? {}) },
+      })
+    } catch (err) {
+      resolve({ ok: false, stdout: '', stderr: String(err.message ?? err), code: -1 })
+      return
+    }
+    let stdout = ''
+    let stderr = ''
+    let done = false
+    const timer = setTimeout(() => {
+      if (done) return
+      done = true
+      try { child.kill('SIGKILL') } catch {}
+      resolve({ ok: false, stdout, stderr: stderr + '\ntimed out', code: -1 })
+    }, timeout)
+    child.stdout?.on('data', (chunk) => { stdout = (stdout + chunk.toString('utf8')).slice(-65536) })
+    child.stderr?.on('data', (chunk) => { stderr = (stderr + chunk.toString('utf8')).slice(-65536) })
+    child.once('error', (err) => {
+      if (done) return
+      done = true
+      clearTimeout(timer)
+      resolve({ ok: false, stdout, stderr: String(err.message ?? err), code: -1 })
+    })
+    child.once('close', (code) => {
+      if (done) return
+      done = true
+      clearTimeout(timer)
+      resolve({ ok: code === 0, stdout: stdout.trim(), stderr: stderr.trim(), code: code ?? -1 })
+    })
+  })
+}
+
+function curlBinary(root) {
+  return path.join(root, 'app', 'deps', 'impersonate', 'curl-impersonate.exe')
+}
+
+function warpCliPath() {
+  const candidates = [
+    path.join(process.env.ProgramFiles ?? 'C:\\Program Files', 'Cloudflare', 'Cloudflare WARP', 'warp-cli.exe'),
+    path.join(process.env['ProgramFiles(x86)'] ?? 'C:\\Program Files (x86)', 'Cloudflare', 'Cloudflare WARP', 'warp-cli.exe'),
+    path.join(process.env.LOCALAPPDATA ?? '', 'Programs', 'Cloudflare', 'Cloudflare WARP', 'warp-cli.exe'),
+  ]
+  return candidates.find((p) => p && fs.existsSync(p)) ?? null
+}
+
+function torPaths(root) {
+  const home = path.join(process.env.LOCALAPPDATA ?? os.tmpdir(), 'arcode-rotate', 'tor')
+  return {
+    home,
+    exe: path.join(root, 'app', 'deps', 'tor', 'tor.exe'),
+    geoip: path.join(root, 'app', 'deps', 'tor', 'geoip'),
+    data: path.join(home, 'data'),
+    rc: path.join(home, 'torrc'),
+    cookie: path.join(home, 'data', 'control_auth_cookie'),
+    log: path.join(home, 'tor.log'),
+    outLog: path.join(home, 'tor.out.log'),
+    errLog: path.join(home, 'tor.err.log'),
+    socksPort: 9050,
+    controlPort: 9051,
+  }
+}
+
+function wireproxyPath(root) {
+  return path.join(root, 'app', 'deps', 'wireproxy', 'wireproxy.exe')
+}
+
+function portOpen(port, host = '127.0.0.1') {
+  return new Promise((resolve) => {
+    const socket = net.connect({ host, port })
+    socket.setTimeout(350)
+    socket.once('connect', () => { socket.destroy(); resolve(true) })
+    socket.once('timeout', () => { socket.destroy(); resolve(false) })
+    socket.once('error', () => { socket.destroy(); resolve(false) })
+  })
+}
+
+async function trace(socksPort = null, curl = null) {
+  const started = Date.now()
+  const args = ['-sS', '--max-time', String(TRACE_TIMEOUT_MS / 1000)]
+  if (socksPort) args.push('--socks5-hostname', `127.0.0.1:${socksPort}`)
+  args.push(TRACE_URL)
+  const result = await run(curl ?? 'curl', args, { timeout: TRACE_TIMEOUT_MS + 2000 })
+  if (!result.ok) return { ok: false, error: result.stderr || result.stdout || 'trace failed' }
+  const map = {}
+  for (const line of result.stdout.split(/\r?\n/)) {
+    const match = /^([A-Za-z0-9_]+)=(.*)$/.exec(line)
+    if (match) map[match[1]] = match[2].trim()
+  }
+  if (!map.ip) return { ok: false, error: 'trace returned no ip' }
+  return {
+    ok: true,
+    ip: map.ip,
+    warp: map.warp ?? '',
+    colo: map.colo ?? '',
+    country: map.loc ?? '',
+    latencyMs: Date.now() - started,
+  }
+}
+
+function capabilities(root) {
+  const exe = warpCliPath()
+  const tor = torPaths(root)
+  const curl = curlBinary(root)
+  return {
+    warpInstalled: !!exe,
+    warpConnected: false,
+    warpStatusText: exe ? 'Installed' : 'Not installed',
+    warpProxyOpen: false,
+    torBundled: fs.existsSync(tor.exe),
+    torPortOpen: false,
+    activeTorPort: tor.socksPort,
+    wireguardBundled: fs.existsSync(wireproxyPath(root)),
+    sshInstalled: process.platform !== 'win32',
+    curlBundled: fs.existsSync(curl),
+    platform: process.platform,
+  }
+}
+
+async function refreshCapabilities(caps, root) {
+  const exe = warpCliPath()
+  caps.warpInstalled = !!exe
+  if (exe) {
+    const status = await run(exe, ['status'], { timeout: 5000 })
+    const text = (status.stdout || status.stderr).trim()
+    caps.warpStatusText = text.split(/\r?\n/)[0] || 'Unknown'
+    caps.warpConnected = /^Connected/i.test(text)
+    caps.warpProxyOpen = await portOpen(40000)
+  } else {
+    caps.warpConnected = false
+    caps.warpProxyOpen = false
+    caps.warpStatusText = 'Not installed'
+  }
+  const tor = torPaths(root)
+  caps.torBundled = fs.existsSync(tor.exe)
+  caps.torPortOpen = await portOpen(tor.socksPort)
+  caps.activeTorPort = tor.socksPort
+  caps.wireguardBundled = fs.existsSync(wireproxyPath(root))
+  caps.curlBundled = fs.existsSync(curlBinary(root))
+  return caps
+}
+
+function warpRun(exe, args, opts = {}) {
+  return run(exe, args, { timeout: opts.timeout ?? 20000 })
+}
+
+async function waitWarpConnected(exe, seconds) {
+  const deadline = Date.now() + seconds * 1000
+  while (Date.now() < deadline) {
+    const status = await warpRun(exe, ['status'], { timeout: 5000 })
+    if (/^Connected/i.test((status.stdout || status.stderr).trim())) {
+      await new Promise((r) => setTimeout(r, 700))
+      return true
+    }
+    await new Promise((r) => setTimeout(r, 700))
+  }
+  return false
+}
+
+// The 26% hang is MASQUE / Happy Eyeballs failing to establish QUIC through a
+// TLS-inspecting firewall or UDP-blocked network. WireGuard over UDP 2408 or
+// TCP fallback is the reliable path; proxy mode on 127.0.0.1:40000 lets the
+// trace verify actual traffic instead of trusting the client's own status.
+async function fixWarp(root, caps, config) {
+  const exe = warpCliPath()
+  if (!exe) throw new Error('warp-cli.exe not found. Install Cloudflare WARP first.')
+  const curl = curlBinary(root)
+  const proxyPort = 40000
+
+  await warpRun(exe, ['disconnect'])
+  await warpRun(exe, ['mode', 'proxy'])
+  await warpRun(exe, ['proxy', 'port', String(proxyPort)])
+  await warpRun(exe, ['tunnel', 'endpoint', 'reset'])
+  await warpRun(exe, ['tunnel', 'protocol', 'set', 'WireGuard'])
+  await warpRun(exe, ['connect'], { timeout: 30000 })
+
+  if (!(await waitWarpConnected(exe, 20))) {
+    const status = await warpRun(exe, ['status'], { timeout: 5000 })
+    throw new Error(`WARP did not connect in WireGuard mode (${(status.stdout || status.stderr).trim().slice(0, 140)}). Allow UDP 2408/500/1701/4500 and TCP 443/80, exclude WARP from TLS scanning, then retry.`)
+  }
+  const verified = await trace(proxyPort, curl)
+  if (verified.ok && verified.warp === 'on') {
+    return { ok: true, protocol: 'WireGuard', proxyPort, trace: verified }
+  }
+
+  // WireGuard connected but no traffic: reissue the registration and retry.
+  await warpRun(exe, ['registration', 'delete'])
+  await warpRun(exe, ['registration', 'new'])
+  await warpRun(exe, ['disconnect'])
+  await warpRun(exe, ['connect'], { timeout: 30000 })
+  if (!(await waitWarpConnected(exe, 20))) {
+    throw new Error('WARP registration was renewed but did not connect. Check firewall rules and retry.')
+  }
+  const second = await trace(proxyPort, curl)
+  if (second.ok && second.warp === 'on') {
+    return { ok: true, protocol: 'WireGuard', proxyPort, trace: second, renewed: true }
+  }
+  throw new Error('WARP connects but traffic does not pass. Try Tor or a custom proxy, and allow UDP 2408/500/1701/4500 and TCP 443/80.')
+}
+
+async function rotateWarp(root, caps, config) {
+  const exe = warpCliPath()
+  if (!exe) throw new Error('warp-cli.exe not found. Install Cloudflare WARP first.')
+  const curl = curlBinary(root)
+  const status = await warpRun(exe, ['status'], { timeout: 5000 })
+  const text = (status.stdout || status.stderr).trim()
+  if (!/^Connected/i.test(text) || /connecting|26%/i.test(text)) {
+    return fixWarp(root, caps, config)
+  }
+
+  const before = await trace(40000, curl)
+  const protocol = await warpRun(exe, ['settings'], { timeout: 5000 })
+  const current = /WARP tunnel protocol:\s*(\w+)/i.exec(protocol.stdout)?.[1] ?? 'WireGuard'
+  const next = current === 'WireGuard' ? 'MASQUE' : 'WireGuard'
+  await warpRun(exe, ['tunnel', 'protocol', 'set', next])
+  await warpRun(exe, ['disconnect'])
+  await warpRun(exe, ['connect'], { timeout: 30000 })
+
+  if (!(await waitWarpConnected(exe, 20))) {
+    await warpRun(exe, ['tunnel', 'protocol', 'set', current])
+    await warpRun(exe, ['disconnect'])
+    await warpRun(exe, ['connect'], { timeout: 30000 })
+    if (!(await waitWarpConnected(exe, 15))) return fixWarp(root, caps, config)
+  }
+  const after = await trace(40000, curl)
+  if (!after.ok || after.warp !== 'on') return fixWarp(root, caps, config)
+  if (before.ok && before.ip === after.ip) {
+    await warpRun(exe, ['registration', 'delete'])
+    await warpRun(exe, ['registration', 'new'])
+    await warpRun(exe, ['disconnect'])
+    await warpRun(exe, ['connect'], { timeout: 30000 })
+    if (await waitWarpConnected(exe, 20)) {
+      const fresh = await trace(40000, curl)
+      if (fresh.ok && fresh.warp === 'on') return { ok: true, protocol: 'WireGuard', proxyPort: 40000, trace: fresh, renewed: true }
+    }
+  }
+  return { ok: true, protocol: next, proxyPort: 40000, trace: after }
+}
+
+async function ensureTor(root) {
+  const tor = torPaths(root)
+  if (!fs.existsSync(tor.exe)) throw new Error('tor.exe not found at app\\deps\\tor\\tor.exe')
+  if (await portOpen(tor.socksPort) && await portOpen(tor.controlPort)) return { started: false, ...tor }
+
+  await fsp.mkdir(tor.data, { recursive: true })
+  await fsp.mkdir(tor.home, { recursive: true })
+  const lines = [
+    `SocksPort 127.0.0.1:${tor.socksPort}`,
+    `ControlPort 127.0.0.1:${tor.controlPort}`,
+    'CookieAuthentication 1',
+    `DataDirectory ${tor.data}`,
+    `Log notice file ${tor.log}`,
+  ]
+  if (fs.existsSync(tor.geoip)) {
+    lines.push(`GeoIPFile ${path.join(tor.geoip, 'geoip')}`)
+    lines.push(`GeoIPv6File ${path.join(tor.geoip, 'geoip6')}`)
+  }
+  await fsp.writeFile(tor.rc, lines.join('\n') + '\n', 'utf8')
+
+  const child = spawn(tor.exe, ['-f', tor.rc], {
+    detached: true,
+    windowsHide: true,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+  child.unref()
+  const out = fs.createWriteStream(tor.outLog)
+  const err = fs.createWriteStream(tor.errLog)
+  child.stdout?.pipe(out)
+  child.stderr?.pipe(err)
+  child.once('close', () => { out.end(); err.end() })
+
+  const deadline = Date.now() + 15000
+  while (Date.now() < deadline) {
+    if (await portOpen(tor.socksPort) && await portOpen(tor.controlPort)) {
+      return { started: true, ...tor }
+    }
+    await new Promise((r) => setTimeout(r, 250))
+  }
+  throw new Error('Tor did not open its SOCKS and control ports within 15s. See ' + tor.errLog)
+}
+
+async function rotateTor(root) {
+  const tor = await ensureTor(root)
+  const curl = curlBinary(root)
+  if (tor.started) {
+    const first = await trace(tor.socksPort, curl)
+    if (first.ok) return { ok: true, trace: first, note: 'Tor circuit started' }
+  }
+  const response = await new Promise((resolve, reject) => {
+    const socket = net.connect({ host: '127.0.0.1', port: tor.controlPort })
+    let buffer = ''
+    const timer = setTimeout(() => { socket.destroy(); reject(new Error('Tor control port timed out')) }, 5000)
+    socket.once('connect', () => socket.write('AUTHENTICATE ""\r\nSIGNAL NEWNYM\r\nQUIT\r\n'))
+    socket.on('data', (chunk) => { buffer += chunk.toString('utf8') })
+    socket.once('close', () => {
+      clearTimeout(timer)
+      if (/250[- ]OK/.test(buffer)) resolve(true)
+      else reject(new Error('Tor SIGNAL NEWNYM rejected: ' + buffer.trim().slice(0, 160)))
+    })
+    socket.once('error', (err) => { clearTimeout(timer); reject(err) })
+  })
+  if (!response) throw new Error('Tor SIGNAL NEWNYM failed')
+  await new Promise((r) => setTimeout(r, 1200))
+  const after = await trace(tor.socksPort, curl)
+  if (!after.ok) throw new Error('Tor circuit did not pass traffic: ' + after.error)
+  return { ok: true, trace: after, socksPort: tor.socksPort }
+}
+
+function parseWireguardConf(text) {
+  const sections = {}
+  let current = ''
+  for (const line of text.split(/\r?\n/)) {
+    const trimmed = line.trim()
+    if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith(';')) continue
+    const header = /^\[([^\]]+)\]$/.exec(trimmed)
+    if (header) { current = header[1]; sections[current] = sections[current] ?? []; continue }
+    const eq = trimmed.indexOf('=')
+    if (eq > 0 && current) sections[current].push([trimmed.slice(0, eq).trim(), trimmed.slice(eq + 1).trim()])
+  }
+  return sections
+}
+
+function wireproxyConfig(profileText, listenPort) {
+  const parsed = parseWireguardConf(profileText)
+  if (!parsed.Interface || !parsed.Peer) throw new Error('Invalid WireGuard .conf: missing [Interface] or [Peer]')
+  const find = (arr, key) => arr.find(([k]) => k.toLowerCase() === key)?.[1]
+  const privateKey = find(parsed.Interface, 'PrivateKey')
+  const address = find(parsed.Interface, 'Address')
+  const dns = find(parsed.Interface, 'DNS')
+  if (!privateKey) throw new Error('Invalid WireGuard .conf: missing PrivateKey')
+  const lines = [
+    `[Interface]`,
+    `PrivateKey = ${privateKey}`,
+    `Address = ${address ?? '10.0.0.2/32'}`,
+    ...(dns ? [`DNS = ${dns}`] : []),
+    '',
+  ]
+  for (const peer of parsed.Peer) {
+    const block = []
+    for (const [k, v] of peer) block.push(`${k} = ${v}`)
+    lines.push('[Peer]', ...block, '')
+  }
+  lines.push(`[Socks5]`, `BindAddress = 127.0.0.1:${listenPort}`, `Username = `, `Password = `)
+  return lines.join('\n')
+}
+
+let wireproxyChild = null
+async function rotateWireguard(config, root, startPort = 9080) {
+  const exe = wireproxyPath(root)
+  if (!fs.existsSync(exe)) throw new Error('wireproxy.exe not found at app\\deps\\wireproxy\\wireproxy.exe')
+  const enabled = (config.wireguardProfiles ?? []).filter((p) => p.enabled !== false && p.conf)
+  if (enabled.length === 0) throw new Error('No WireGuard .conf profiles configured')
+  const curl = curlBinary(root)
+  const nextIndex = ((config.activeWireguardIndex ?? -1) + 1) % enabled.length
+  const profile = enabled[nextIndex]
+  const proxyPort = startPort + (nextIndex % 20)
+  const runtimeDir = path.join(os.tmpdir(), 'arcode-egress-wg')
+  await fsp.mkdir(runtimeDir, { recursive: true })
+  const confFile = path.join(runtimeDir, `wg-${nextIndex}.conf`)
+  await fsp.writeFile(confFile, wireproxyConfig(profile.conf, proxyPort), 'utf8')
+
+  if (wireproxyChild && !wireproxyChild.killed) {
+    try { wireproxyChild.kill('SIGTERM') } catch {}
+    wireproxyChild = null
+  }
+  const child = spawn(exe, ['-c', confFile], { detached: true, windowsHide: true, stdio: 'ignore' })
+  child.unref()
+  wireproxyChild = child
+  const deadline = Date.now() + 8000
+  let verified = null
+  while (Date.now() < deadline) {
+    if (await portOpen(proxyPort)) {
+      verified = await trace(proxyPort, curl)
+      if (verified.ok) break
+    }
+    await new Promise((r) => setTimeout(r, 300))
+  }
+  if (!verified?.ok) throw new Error('WireGuard tunnel did not pass traffic: ' + (verified?.error ?? 'SOCKS port closed'))
+  config.activeWireguardIndex = nextIndex
+  return { ok: true, trace: verified, socksPort: proxyPort, profile: profile.name ?? profile.id }
+}
+
+function proxyTrace(proxy, curl, viaWarp) {
+  const url = typeof proxy === 'string' ? proxy : proxy.url
+  const parsed = new URL(url)
+  const host = parsed.hostname
+  const port = Number(parsed.port || (parsed.protocol === 'https:' ? 443 : 1080))
+  const args = ['-sS', '--max-time', String(TRACE_TIMEOUT_MS / 1000)]
+  if (viaWarp) args.push('--socks5-hostname', '127.0.0.1:40000')
+  if (parsed.protocol === 'socks5:' || parsed.protocol === 'socks5h:') {
+    args.push('--socks5-hostname', `${host}:${port}`)
+  } else {
+    args.push('--proxy', `${parsed.protocol}//${host}:${port}`)
+  }
+  if (parsed.username || parsed.password) {
+    args.push('--proxy-userpwd', `${decodeURIComponent(parsed.username)}:${decodeURIComponent(parsed.password)}`)
+  }
+  args.push(TRACE_URL)
+  return run(curl, args, { timeout: TRACE_TIMEOUT_MS + 2000 }).then((result) => {
+    if (!result.ok) return { ok: false, error: result.stderr || 'proxy trace failed' }
+    const map = {}
+    for (const line of result.stdout.split(/\r?\n/)) {
+      const m = /^([A-Za-z0-9_]+)=(.*)$/.exec(line)
+      if (m) map[m[1]] = m[2].trim()
+    }
+    return map.ip ? { ok: true, ip: map.ip, colo: map.colo ?? '', country: map.loc ?? '', warp: map.warp ?? '' } : { ok: false, error: 'no ip in trace' }
+  })
+}
+
+async function rotateProxyPool(config, root) {
+  const curl = curlBinary(root)
+  const enabled = (config.proxies ?? []).filter((p) => p.enabled !== false && p.url)
+  if (enabled.length === 0) throw new Error('No proxies configured in the pool')
+  const start = Number(config.activeProxyIndex ?? 0)
+  const viaWarp = !!config.chainProxiesViaWarp && !!(warpCliPath() && (await portOpen(40000)))
+  for (let offset = 1; offset <= enabled.length; offset += 1) {
+    const index = (start + offset) % enabled.length
+    const checked = await proxyTrace(enabled[index], curl, viaWarp)
+    if (checked.ok) {
+      config.activeProxyIndex = index
+      return { ok: true, trace: checked, proxy: enabled[index].url, viaWarp }
+    }
+  }
+  throw new Error('All configured proxies failed the IP trace')
+}
+
+async function rotateWorker(config, root) {
+  const curl = curlBinary(root)
+  const workers = (config.cloudflareWorkers ?? []).filter((w) => w.enabled !== false && w.url)
+  if (workers.length === 0) throw new Error('No Cloudflare Worker URLs configured')
+  const index = ((config.activeWorkerIndex ?? -1) + 1) % workers.length
+  const worker = workers[index]
+  const args = ['-sS', '--max-time', String(TRACE_TIMEOUT_MS / 1000)]
+  if (worker.token) args.push('-H', `authorization: Bearer ${worker.token}`)
+  args.push(worker.url.replace(/\/+$/, '') + '/cdn-cgi/trace')
+  const result = await run(curl, args, { timeout: TRACE_TIMEOUT_MS + 2000 })
+  if (!result.ok) throw new Error('Worker trace failed: ' + (result.stderr || 'unknown error'))
+  const map = {}
+  for (const line of result.stdout.split(/\r?\n/)) {
+    const m = /^([A-Za-z0-9_]+)=(.*)$/.exec(line)
+    if (m) map[m[1]] = m[2].trim()
+  }
+  if (!map.ip) throw new Error('Worker returned no IP')
+  config.activeWorkerIndex = index
+  return { ok: true, trace: { ok: true, ip: map.ip, colo: map.colo ?? '', country: map.loc ?? '', warp: '' }, worker: worker.url }
+}
+
+let sshChild = null
+async function rotateSsh(config, root) {
+  const tunnels = (config.sshTunnels ?? []).filter((t) => t.enabled !== false && t.host)
+  if (tunnels.length === 0) throw new Error('No SSH tunnels configured')
+  const index = ((config.activeSshIndex ?? -1) + 1) % tunnels.length
+  const tunnel = tunnels[index]
+  const port = 1080 + (index % 20)
+  const args = ['-N', '-D', `127.0.0.1:${port}`, '-C', '-o', 'ServerAliveInterval=30', '-o', 'ExitOnForwardFailure=yes']
+  if (tunnel.identityFile) args.push('-i', tunnel.identityFile)
+  if (tunnel.port) args.push('-p', String(tunnel.port))
+  args.push(`${tunnel.username ? tunnel.username + '@' : ''}${tunnel.host}`)
+  if (sshChild && !sshChild.killed) {
+    try { sshChild.kill('SIGTERM') } catch {}
+    sshChild = null
+  }
+  const child = spawn('ssh', args, { detached: true, windowsHide: true, stdio: 'ignore' })
+  child.unref()
+  sshChild = child
+  const curl = curlBinary(root)
+  const deadline = Date.now() + 10000
+  let verified = null
+  while (Date.now() < deadline) {
+    if (await portOpen(port)) {
+      verified = await trace(port, curl)
+      if (verified.ok) break
+    }
+    await new Promise((r) => setTimeout(r, 300))
+  }
+  if (!verified?.ok) throw new Error('SSH dynamic tunnel did not pass traffic: ' + (verified?.error ?? 'port closed'))
+  config.activeSshIndex = index
+  return { ok: true, trace: verified, socksPort: port, host: tunnel.host }
+}
+
+async function rotateMethod(method, config, state, caps, root) {
+  switch (method) {
+    case 'cloudflare-warp': return rotateWarp(root, caps, config)
+    case 'tor': return rotateTor(root)
+    case 'wireguard': return rotateWireguard(config, root)
+    case 'proxy-pool': return rotateProxyPool(config, root)
+    case 'cloudflare-worker': return rotateWorker(config, root)
+    case 'ssh-tunnel': return rotateSsh(config, root)
+    case 'direct': return trace(null, curlBinary(root))
+    default: throw new Error('Unknown rotation method: ' + method)
+  }
+}
+
+function recordRotation(state, config, result, method, fromIp) {
+  const now = Date.now()
+  const id = crypto.randomUUID()
+  const entry = {
+    id,
+    method,
+    at: now,
+    fromIp: fromIp ?? state.currentIp ?? null,
+    toIp: result.trace?.ip ?? null,
+    colo: result.trace?.colo ?? '',
+    country: result.trace?.country ?? '',
+    detail: result.note ?? (result.viaWarp ? `WARP → ${method}` : undefined) ?? 'Rotated via ' + method,
+    ok: true,
+  }
+  state.history = [entry, ...(state.history ?? [])].slice(0, MAX_HISTORY)
+  state.rotationsLastHour = [...(state.rotationsLastHour ?? []).filter((t) => now - t < 3600000), now]
+  if (result.trace?.ip && result.trace.ip !== fromIp && !state.burntIps.includes(result.trace.ip)) {
+    state.burntIps = [...state.burntIps, result.trace.ip].slice(-MAX_BURNT)
+  }
+  state.currentIp = result.trace?.ip ?? state.currentIp
+  state.currentColo = result.trace?.colo ?? ''
+  state.currentCountry = result.trace?.country ?? ''
+  state.lastIp = fromIp ?? state.lastIp
+  state.lastColo = state.currentColo
+  state.lastCountry = state.currentCountry
+  state.lastProbeAt = now
+  state.lastProbeLatencyMs = result.trace?.latencyMs ?? 0
+  state.lastStatus = 'ok'
+  state.lastError = null
+  return entry
+}
+
+function ensureBridgeRoutes(req) {
+  const url = new URL(req.url, 'http://127.0.0.1')
+  const pathname = url.pathname
+  return /^\/_(arcodeapp|olliecode)\/egress(?:\/|$)/.test(pathname)
+    ? pathname.replace(/^\/_(?:arcodeapp|olliecode)(?=\/egress)/, '')
+    : null
+}
+
+function sendJson(res, status, body) {
+  const payload = Buffer.from(JSON.stringify(body), 'utf8')
+  res.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'content-length': payload.length,
+    'cache-control': 'no-store',
+    'access-control-allow-origin': '*',
+    'access-control-allow-headers': '*',
+    'access-control-allow-methods': 'GET, POST, OPTIONS',
+  })
+  res.end(payload)
+}
+
+function parseBody(buffer) {
+  if (!buffer || !buffer.length) return {}
+  try {
+    const parsed = JSON.parse(buffer.toString('utf8'))
+    return parsed && typeof parsed === 'object' ? parsed : {}
+  } catch {
+    return {}
+  }
+}
+
+function proxyToEngine(req, res, upstreamUrl, body) {
+  const target = new URL(req.url, upstreamUrl)
+  const headers = { ...req.headers }
+  delete headers.host
+  delete headers.connection
+  const forwarded = http.request(
+    {
+      hostname: target.hostname,
+      port: target.port,
+      path: target.pathname + target.search,
+      method: req.method,
+      headers,
+    },
+    (upstream) => {
+      res.writeHead(upstream.statusCode ?? 502, upstream.headers)
+      upstream.pipe(res)
+    },
+  )
+  forwarded.once('error', (err) => {
+    if (!res.headersSent) sendJson(res, 502, { error: `Engine unreachable: ${err.message}` })
+    else res.end()
+  })
+  if (body && body.length) forwarded.write(body)
+  forwarded.end()
+}
+
+function startEngine(opts) {
+  const engine = opts.engine
+  if (!engine) throw new Error('Missing --engine')
+  const args = ['serve', '--hostname', '127.0.0.1', '--port', '0']
+  const env = { ...process.env }
+  delete env.OPENCODE_SERVER_PASSWORD
+  delete env.OPENCODE_SERVER_USERNAME
+  // Windows .cmd/.bat launchers require cmd.exe; Node rejects them with EINVAL
+  // when spawned directly.
+  const isBatch = /\.cmd$/i.test(engine) || /\.bat$/i.test(engine)
+  const command = isBatch ? `"${engine}" ${args.map((a) => `"${a}"`).join(' ')}` : engine
+  const spawnArgs = isBatch ? [] : args
+  const child = spawn(command, spawnArgs, {
+    windowsHide: true,
+    shell: isBatch,
+    stdio: ['ignore', 'pipe', 'pipe'],
+    env,
+  })
+  let tail = ''
+  const capture = (chunk) => { tail = (tail + chunk.toString('utf8')).slice(-8192) }
+  child.stdout?.on('data', capture)
+  child.stderr?.on('data', capture)
+  child.once('error', (err) => { tail += `\nspawn error: ${err.message}` })
+  return { child, tail: () => tail }
+}
+
+async function waitEngineUrl(proc, timeoutMs = 120000) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    const match = /listening on (https?:\/\/[^\s"']+)/i.exec(proc.tail())
+    if (match) return match[1].replace(/[.,;]+$/, '')
+    if (proc.child.exitCode !== null && proc.child.exitCode !== 0) {
+      throw new Error('Engine exited before listening: ' + proc.tail().trim().slice(-400))
+    }
+    await new Promise((r) => setTimeout(r, 25))
+  }
+  throw new Error('Timed out waiting for the engine to listen: ' + proc.tail().trim().slice(-400))
+}
+
+async function main() {
+  const opts = parseArgs(process.argv.slice(2))
+  const root = repoRoot()
+  const stateFile = opts.state ?? path.join(os.homedir(), '.local', 'state', 'opencode', 'service.json')
+  const file = configPath(stateFile)
+
+  let saved = {}
+  try {
+    saved = JSON.parse(await fsp.readFile(file, 'utf8'))
+  } catch {}
+  const config = { ...defaultConfig(), ...(saved.config ?? {}) }
+  const state = { ...defaultState(), ...(saved.state ?? {}) }
+  state.rotating = false
+  let writeTimer = null
+  const persist = () => {
+    if (writeTimer) clearTimeout(writeTimer)
+    writeTimer = setTimeout(() => {
+      fsp.writeFile(file, JSON.stringify({ config, state }, null, 2), 'utf8').catch(() => {})
+    }, STATE_SAVE_DEBOUNCE_MS)
+  }
+
+  const proc = startEngine(opts)
+  const upstreamUrl = await waitEngineUrl(proc)
+  const caps = await refreshCapabilities(capabilities(root), root)
+  if (caps.warpConnected) {
+    const curl = curlBinary(root)
+    const initial = await trace(await portOpen(40000) ? 40000 : null, curl)
+    if (initial.ok) {
+      state.currentIp = initial.ip
+      state.currentColo = initial.colo
+      state.currentCountry = initial.country
+      state.lastProbeAt = Date.now()
+      state.lastProbeLatencyMs = initial.latencyMs
+    }
+  }
+  persist()
+
+  const handleEgress = async (req, res, route, body) => {
+    try {
+      switch (route) {
+        case '/egress': {
+          await refreshCapabilities(caps, root)
+          if (req.method === 'POST') {
+            Object.assign(config, body.config ?? body)
+            persist()
+          }
+          sendJson(res, 200, { config, state, capabilities: caps })
+          return
+        }
+        case '/egress/config': {
+          Object.assign(config, body.config ?? body)
+          if (body.probe) {
+            const checked = await trace(caps.warpConnected && caps.warpProxyOpen ? 40000 : null, curlBinary(root))
+            if (checked.ok) {
+              state.currentIp = checked.ip
+              state.currentColo = checked.colo
+              state.currentCountry = checked.country
+              state.lastProbeAt = Date.now()
+              state.lastProbeLatencyMs = checked.latencyMs
+            }
+          }
+          persist()
+          sendJson(res, 200, { ok: true, config, state, capabilities: caps })
+          return
+        }
+        case '/egress/probe': {
+          const socks = body.socksPort ?? (caps.warpConnected && caps.warpProxyOpen ? 40000 : caps.torPortOpen ? caps.activeTorPort : null)
+          const checked = await trace(socks, curlBinary(root))
+          if (checked.ok) {
+            state.currentIp = checked.ip
+            state.currentColo = checked.colo
+            state.currentCountry = checked.country
+            state.lastProbeAt = Date.now()
+            state.lastProbeLatencyMs = checked.latencyMs
+            state.lastStatus = 'ok'
+            state.lastError = null
+          } else {
+            state.lastStatus = 'error'
+            state.lastError = checked.error
+          }
+          persist()
+          sendJson(res, 200, { ok: checked.ok, config, state, probe: checked })
+          return
+        }
+        case '/egress/rotate': {
+          if (state.rotating) {
+            sendJson(res, 409, { ok: false, config, state, result: { detail: 'Rotation already in progress' } })
+            return
+          }
+          state.rotating = true
+          persist()
+          const fromIp = state.currentIp
+          const requested = body.method && METHODS.includes(body.method) ? body.method : config.activeMethod ?? 'auto'
+          const order = requested === 'auto'
+            ? (config.failoverOrder ?? defaultConfig().failoverOrder).filter((m) => m !== 'direct')
+            : [requested]
+          let lastError = ''
+          let outcome = null
+          let usedMethod = requested
+          for (const method of order) {
+            try {
+              outcome = await rotateMethod(method, config, state, caps, root)
+              usedMethod = method
+              break
+            } catch (err) {
+              lastError = err.message ?? String(err)
+              if (requested !== 'auto') break
+            }
+          }
+          state.rotating = false
+          if (!outcome) {
+            state.lastStatus = 'error'
+            state.lastError = lastError
+            persist()
+            sendJson(res, 200, {
+              ok: false,
+              config,
+              state,
+              result: { id: crypto.randomUUID(), method: requested, fromIp, toIp: null, detail: lastError || 'No rotation method succeeded' },
+            })
+            return
+          }
+          const entry = recordRotation(state, config, outcome, usedMethod, fromIp)
+          persist()
+          sendJson(res, 200, {
+            ok: true,
+            config,
+            state,
+            result: {
+              id: entry.id,
+              method: usedMethod,
+              fromIp: entry.fromIp,
+              toIp: entry.toIp,
+              colo: entry.colo,
+              detail: entry.detail,
+            },
+          })
+          return
+        }
+        case '/egress/warp': {
+          const action = body.action ?? 'status'
+          const exe = warpCliPath()
+          let output = ''
+          let ok = true
+          let downloadUrl = null
+          if (!exe) {
+            ok = false
+            output = 'warp-cli.exe not found'
+            downloadUrl = WARP_INSTALL_URL
+          } else if (action === 'status') {
+            const status = await warpRun(exe, ['status'], { timeout: 5000 })
+            output = (status.stdout || status.stderr).trim()
+          } else if (action === 'connect') {
+            const result = await warpRun(exe, ['connect'], { timeout: 30000 })
+            ok = result.ok
+            output = (result.stdout || result.stderr).trim()
+          } else if (action === 'disconnect') {
+            const result = await warpRun(exe, ['disconnect'])
+            ok = result.ok
+            output = (result.stdout || result.stderr).trim()
+          } else if (action === 'fix') {
+            const fixed = await fixWarp(root, caps, config)
+            output = `WARP connected via ${fixed.protocol}, ip=${fixed.trace.ip} colo=${fixed.trace.colo}`
+          } else if (action === 'install') {
+            downloadUrl = WARP_INSTALL_URL
+            output = 'Downloading the official Cloudflare WARP installer...'
+            const installer = path.join(os.tmpdir(), 'CloudflareWARP.exe')
+            const dl = await run(curlBinary(root), ['-L', '-sS', '-o', installer, 'https://pkg.cloudflareclient.com/releases/CloudflareWARP.exe'], { timeout: 60000 })
+            if (dl.ok && fs.existsSync(installer)) {
+              const spawned = spawn(installer, [], { detached: true, windowsHide: true, stdio: 'ignore' })
+              spawned.unref()
+              output = 'Launched the official Cloudflare WARP installer.'
+            } else {
+              ok = false
+              output = 'Download failed; open the Cloudflare WARP download page manually.'
+            }
+          } else {
+            ok = false
+            output = `Unknown WARP action: ${action}`
+          }
+          await refreshCapabilities(caps, root)
+          persist()
+          sendJson(res, 200, { ok, config, state, capabilities: caps, output, warpMissing: !exe, downloadUrl })
+          return
+        }
+        case '/egress/harvest': {
+          const curl = curlBinary(root)
+          const sources = (config.harvestSources ?? []).filter((u) => /^https?:\/\//.test(u))
+          const added = []
+          for (const source of sources.slice(0, 4)) {
+            const fetched = await run(curl, ['-sS', '--max-time', '10', source], { timeout: 12000 })
+            if (!fetched.ok) continue
+            for (const line of fetched.stdout.split(/\r?\n/)) {
+              const candidate = line.trim()
+              if (!/^\d{1,3}(?:\.\d{1,3}){3}:\d{2,5}$/.test(candidate)) continue
+              const url = `http://${candidate}`
+              if ((config.proxies ?? []).some((p) => p.url === url)) continue
+              const checked = await proxyTrace(url, curl, false)
+              if (checked.ok) added.push({ id: crypto.randomUUID(), url, enabled: true, ip: checked.ip, source })
+              if (added.length >= 20) break
+            }
+            if (added.length >= 20) break
+          }
+          config.proxies = [...(config.proxies ?? []), ...added].slice(0, 100)
+          persist()
+          sendJson(res, 200, {
+            ok: added.length > 0,
+            config,
+            state,
+            totalPool: config.proxies.length,
+            detail: added.length ? `Verified ${added.length} fresh proxies (${config.proxies.length} total)` : 'No working proxies found; add harvest URLs in Advanced',
+          })
+          return
+        }
+        case '/egress/test-node': {
+          const curl = curlBinary(root)
+          const kind = body.kind ?? 'proxy-pool'
+          let checked
+          if (kind === 'cloudflare-worker') {
+            const url = String(body.url ?? '')
+            checked = await run(curl, ['-sS', '--max-time', '8', url.replace(/\/+$/, '') + '/cdn-cgi/trace'], { timeout: 10000 })
+              .then((r) => {
+                if (!r.ok) return { ok: false, error: r.stderr }
+                const map = {}
+                for (const line of r.stdout.split(/\r?\n/)) {
+                  const m = /^([A-Za-z0-9_]+)=(.*)$/.exec(line)
+                  if (m) map[m[1]] = m[2].trim()
+                }
+                return map.ip ? { ok: true, ip: map.ip, colo: map.colo ?? '', country: map.loc ?? '' } : { ok: false, error: 'no ip in trace' }
+              })
+          } else {
+            const proxy = body.url ?? body.endpoint
+            checked = proxy ? await proxyTrace(proxy, curl, !!body.viaWarp) : { ok: false, error: 'missing node url' }
+          }
+          sendJson(res, 200, { ok: checked.ok, config, probe: checked })
+          return
+        }
+        case '/egress/clear-history': {
+          state.history = []
+          persist()
+          sendJson(res, 200, { ok: true, config, state })
+          return
+        }
+        case '/egress/clear-burnt': {
+          state.burntIps = []
+          persist()
+          sendJson(res, 200, { ok: true, config, state })
+          return
+        }
+        default:
+          sendJson(res, 404, { error: `Unknown egress route: ${route}` })
+      }
+    } catch (err) {
+      state.rotating = false
+      state.lastStatus = 'error'
+      state.lastError = err.message ?? String(err)
+      persist()
+      sendJson(res, 200, { ok: false, config, state, error: state.lastError, result: { detail: state.lastError } })
+    }
+  }
+
+  const server = http.createServer((req, res) => {
+    const route = ensureBridgeRoutes(req)
+    const chunks = []
+    let size = 0
+    req.on('data', (chunk) => {
+      size += chunk.length
+      if (size <= 1024 * 1024) chunks.push(chunk)
+    })
+    req.on('end', () => {
+      const bodyBuffer = chunks.length ? Buffer.concat(chunks) : null
+      if (route) {
+        handleEgress(req, res, route, parseBody(bodyBuffer)).catch((err) => sendJson(res, 500, { error: err.message }))
+      } else {
+        proxyToEngine(req, res, upstreamUrl, bodyBuffer)
+      }
+    })
+  })
+
+  server.listen(Number(opts.port ?? 0), opts.host ?? '127.0.0.1', () => {
+    const { port } = server.address()
+    console.log(`${BRIDGE_MARKER} listening on http://127.0.0.1:${port}`)
+  })
+
+  let stopping = false
+  const stopChild = (child) => {
+    if (!child || child.killed) return
+    try {
+      if (process.platform === 'win32') {
+        spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' }).unref()
+      } else {
+        child.kill('SIGTERM')
+      }
+    } catch {}
+  }
+  const shutdown = () => {
+    if (stopping) return
+    stopping = true
+    server.close()
+    stopChild(proc.child)
+    stopChild(wireproxyChild)
+    stopChild(sshChild)
+    setTimeout(() => process.exit(0), 300).unref()
+  }
+  process.on('SIGTERM', shutdown)
+  process.on('SIGINT', shutdown)
+  proc.child.once('exit', () => {
+    server.close()
+    process.exit(0)
+  })
+}
+
+main().catch((err) => {
+  console.error(`[egress-bridge] ${err.stack ?? err}`)
+  process.exit(1)
+})

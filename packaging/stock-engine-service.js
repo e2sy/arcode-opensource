@@ -8,9 +8,13 @@
 //
 // This module keeps the shell's exported surface (`Service`, `discover`,
 // `ensure`, `stop`, `headers`, `fallback`) and implements it against the stock
-// CLI instead: start `serve --hostname 127.0.0.1 --port 0`, read the listening
-// URL off stdout, record it in the same `service.json` shape the shell writes,
-// and hand back basic-auth credentials the shell accepts.
+// CLI instead: start the local egress bridge in front of the engine, read the
+// listening URL off stdout, record it in the same `service.json` shape the
+// shell writes, and hand back basic-auth credentials the shell accepts.
+//
+// The bridge answers /_arcodeapp/egress* (the Usage Shield routes the stock
+// engine does not implement) and proxies everything else to the engine. If the
+// bridge file is absent, the engine is started directly as before.
 //
 // Dropped relative to the fork client: service takeover/handoff between
 // versions, persistent PTY handoff, and the /api/info health probe. The stock
@@ -18,9 +22,11 @@
 // reuse while the pid is alive".
 import { spawn } from 'node:child_process'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
+import { existsSync } from 'node:fs'
 import { readFile, rm, writeFile } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
+import { fileURLToPath } from 'node:url'
 
 const USERNAME = 'opencode'
 const START_TIMEOUT_MS = 120000
@@ -29,6 +35,22 @@ const STOP_POLL_INTERVAL_MS = 50
 const STOP_POLL_ATTEMPTS = 100
 const OUTPUT_TAIL_BYTES = 8192
 const LISTEN_PATTERN = /listening on (https?:\/\/[^\s"']+)/i
+const BRIDGE_MARKER = 'arcode-open-source: local egress bridge'
+
+function here() {
+  return dirname(fileURLToPath(import.meta.url))
+}
+
+function findBridge() {
+  const self = here()
+  const pkgRoot = resolve(self, '..', '..')
+  return [
+    join(pkgRoot, 'resources', 'egress-bridge.mjs'),
+    join(self, 'egress-bridge.mjs'),
+    join(pkgRoot, 'packaging', 'egress-bridge.mjs'),
+    join(pkgRoot, '..', 'packaging', 'egress-bridge.mjs'),
+  ].find((candidate) => existsSync(candidate))
+}
 
 function fallback() {
   return join(process.env.XDG_STATE_HOME ?? join(homedir(), '.local', 'state'), 'opencode', 'service.json')
@@ -97,23 +119,24 @@ async function stop(options = {}) {
     await rm(file, { force: true }).catch(() => undefined)
     return
   }
-  try {
-    process.kill(state.pid, 'SIGTERM')
-  } catch {
-    await rm(file, { force: true }).catch(() => undefined)
-    return
-  }
-  for (let attempt = 0; attempt <= STOP_POLL_ATTEMPTS; attempt += 1) {
-    if (!isAlive(state.pid)) break
-    if (attempt < STOP_POLL_ATTEMPTS) await sleep(STOP_POLL_INTERVAL_MS)
-  }
-  if (isAlive(state.pid)) {
+  const killTree = (force) => {
+    if (process.platform === 'win32') {
+      // On Windows the bridge owns the engine child; terminate the whole tree.
+      spawn('taskkill', ['/pid', String(state.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' }).unref()
+      return
+    }
     try {
-      process.kill(state.pid, 'SIGKILL')
+      process.kill(state.pid, force ? 'SIGKILL' : 'SIGTERM')
     } catch {
       // already gone
     }
   }
+  killTree(false)
+  for (let attempt = 0; attempt <= STOP_POLL_ATTEMPTS; attempt += 1) {
+    if (!isAlive(state.pid)) break
+    if (attempt < STOP_POLL_ATTEMPTS) await sleep(STOP_POLL_INTERVAL_MS)
+  }
+  if (isAlive(state.pid)) killTree(true)
   await rm(file, { force: true }).catch(() => undefined)
 }
 
@@ -216,7 +239,23 @@ async function ensure(options = {}) {
   const version = typeof options.version === 'string' ? options.version : 'unknown'
   options.onStart?.('missing')
 
-  const proc = startProcess(binary, stockArgs(), childEnv(options.env))
+  const bridge = options.bridge ?? findBridge()
+  let launchBinary = binary
+  let launchArgs = stockArgs()
+  let launchEnv = childEnv(options.env)
+  if (bridge && !options.command?.includes('--no-bridge')) {
+    // The bridge owns the advertised URL and spawns the engine behind it.
+    // service.json's pid is the bridge, so stop() takes the engine with it.
+    launchBinary = process.execPath
+    launchArgs = [bridge, '--engine', binary, '--state', file]
+    launchEnv = childEnv({
+      ...options.env,
+      ELECTRON_RUN_AS_NODE: '1',
+      ARCODE_BRIDGE: '1',
+    })
+  }
+
+  const proc = startProcess(launchBinary, launchArgs, launchEnv)
   let url
   try {
     url = await waitForUrl(proc, START_TIMEOUT_MS)

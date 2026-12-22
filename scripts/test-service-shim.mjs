@@ -1,12 +1,12 @@
 #!/usr/bin/env node
 // Checks the stock-engine service shim end to end.
 //
-//   1. capability detection — the patch swaps the service chunk only when the
-//      engine next to the tree has no `--service` flag
+//   1. patcher installs the service shim and local egress bridge for both
+//      stock and fork engines (the bridge answers /_arcodeapp/egress*)
 //   2. discover — a live pid with a reachable URL is reused, a dead pid is not
-//   3. ensure/stop — a stub engine is spawned, its listening URL recorded in
-//      service.json, and the pid is reaped on stop (POSIX only; the stub needs
-//      an exec bit and a shebang)
+//   3. ensure/stop — a stub engine is spawned behind the bridge, its listening
+//      URL recorded in service.json, and the pid is reaped on stop (POSIX only;
+//      the stub needs an exec bit and a shebang)
 //
 // Usage: node scripts/test-service-shim.mjs [--json]
 // Exit codes: 0 pass, 1 failure, 2 usage error.
@@ -22,6 +22,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const PATCHER = path.join(repo, 'scripts', 'apply-opensource-patch.mjs')
 const SHIM = path.join(repo, 'packaging', 'stock-engine-service.js')
+const BRIDGE = path.join(repo, 'packaging', 'egress-bridge.mjs')
 const json = process.argv.includes('--json')
 
 const results = []
@@ -87,16 +88,19 @@ check('stock engine (no --service) gets the shim', () => {
   const text = chunkText(pkg)
   assert(text.includes('stock-engine service shim'), 'chunk not replaced')
   assert(!text.includes('serve`,`--service`'), 'fork command left in chunk')
-  return 'chunk replaced'
+  assert(payload.egressBridge?.state === 'installed', `bridge state=${payload.egressBridge?.state}`)
+  assert(fs.existsSync(path.join(pkg, 'resources', 'egress-bridge.mjs')), 'bridge not staged')
+  return 'chunk + bridge installed'
 })
 
-check('fork engine (has --service) is left alone', () => {
+check('fork engine also gets the shim and egress bridge', () => {
   const pkg = makeTree('fork', 'binary bytes with --service inside')
   const { status, payload } = runPatcher(pkg)
   assert(status === 0, `patcher exit ${status}`)
-  assert(payload.serviceShim?.state === 'not-needed', `state=${payload.serviceShim?.state}`)
-  assert(chunkText(pkg) === '// stock service chunk\n', 'chunk was modified')
-  return 'skipped'
+  assert(payload.serviceShim?.state === 'needed', `state=${payload.serviceShim?.state}`)
+  assert(payload.egressBridge?.state === 'installed', `bridge state=${payload.egressBridge?.state}`)
+  assert(chunkText(pkg).includes('stock-engine service shim'), 'chunk not replaced')
+  return 'shim + bridge installed'
 })
 
 check('re-running the patcher is idempotent', () => {
@@ -107,6 +111,7 @@ check('re-running the patcher is idempotent', () => {
   assert(second.status === 0, `second exit ${second.status}`)
   assert(second.payload.serviceShim?.state === 'present', `second state=${second.payload.serviceShim?.state}`)
   assert(second.payload.serviceShim?.applied === false, 'second run rewrote the chunk')
+  assert(second.payload.egressBridge?.applied === false, 'second run rewrote the bridge')
   return 'present, not rewritten'
 })
 
@@ -175,9 +180,25 @@ if (process.platform === 'win32') {
     const file = path.join(root, 'state', 'service.json')
     fs.mkdirSync(path.dirname(file), { recursive: true })
 
-    const endpoint = await shim.ensure({ file, version: '9.9.9', command: [stub, 'serve', '--service'] })
+    const endpoint = await shim.ensure({
+      file,
+      version: '9.9.9',
+      command: [stub, 'serve', '--service'],
+      bridge: BRIDGE,
+    })
     assert(/^http:\/\/127\.0\.0\.1:\d+$/.test(endpoint.url), `url=${endpoint.url}`)
     assert(endpoint.auth?.type === 'basic', 'auth is not basic')
+
+    const egress = await fetch(endpoint.url + '/_arcodeapp/egress')
+    assert(egress.status === 200, `egress status ${egress.status}`)
+    const body = await egress.json()
+    assert(body.config && body.state && body.capabilities, 'egress payload incomplete')
+
+    const alt = await fetch(endpoint.url + '/_olliecode/egress')
+    assert(alt.status === 200, `alternate prefix status ${alt.status}`)
+
+    const proxied = await fetch(endpoint.url + '/api/ping')
+    assert(proxied.status === 200 && (await proxied.text()) === 'ok', 'engine proxy failed')
 
     const state = JSON.parse(fs.readFileSync(file, 'utf8'))
     assert(state.url === endpoint.url, 'state url mismatch')
