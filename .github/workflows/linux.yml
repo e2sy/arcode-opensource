@@ -69,17 +69,18 @@ jobs:
         with:
           node-version: 24
 
-      - name: Cache Electron archive
-        uses: actions/cache@v4
-        with:
-          path: vendor/electron
-          key: electron-44.9.1-linux-x64
-
-      - name: Stage, patch and verify
-        run: bash scripts/build-linux.sh --skip-deps
+      - name: Stage, patch and verify (installs production dependencies)
+        run: bash scripts/build-linux.sh
 
       - name: Package tarball
         run: bash scripts/package-release-linux.sh --arch x64
+
+      - name: Tarball carries runtime dependencies
+        run: |
+          tar -tzf release/arcode-opensource-*-linux-x64.tar.gz | \
+            grep -qE '^\./desktop-pkg/node_modules/@lydell/node-pty/index\.js$' || \
+            tar -tzf release/arcode-opensource-*-linux-x64.tar.gz | \
+            grep -qE '^desktop-pkg/node_modules/@lydell/node-pty/index\.js$'
 
       - uses: actions/upload-artifact@v4
         with:
