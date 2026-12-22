@@ -34,8 +34,9 @@ publisher. Compare the file's SHA-256 with `SHA256SUMS.txt` from the release.
 No. Electron and the engine ship inside the app folder.
 
 **Does it work on Linux or macOS?**
-The shipped build is Windows x64 only. Nothing in the desktop shell is
-Windows-specific by design, but this release does not ship other builds.
+Linux is supported (x64 and arm64): portable tree, rootless installer,
+`.desktop` + AppStream metadata, and a CI build. See
+[`BUILDING-LINUX.md`](BUILDING-LINUX.md). macOS has no shipped build yet.
 
 ## Building and contributing
 

@@ -6,377 +6,439 @@
 
 ### The workspace that got out of the locked drawer.
 
-**No license. No activation. No trial timer. No phone-home.**
+**No license key. No activation. No trial timer. No licensing phone-home.**
 
 One download. One launch. Straight to the bench.
 
 [![License: MIT](https://img.shields.io/github/license/e2sy/arcode-opensource?color=blue)](LICENSE)
 [![Latest release](https://img.shields.io/github/v/release/e2sy/arcode-opensource?label=release&color=success)](https://github.com/e2sy/arcode-opensource/releases/latest)
-[![Platform](https://img.shields.io/badge/platform-Windows%20x64%20%7C%20Linux%20x64-0078D6)](#system-requirements)
+[![Platform](https://img.shields.io/badge/platform-Windows%20x64%20%7C%20Linux%20x64%20%26%20arm64-0078D6)](#download)
 [![Electron](https://img.shields.io/badge/Electron-44.9.1-47848F)](https://www.electronjs.org/)
 [![CI](https://img.shields.io/github/actions/workflow/status/e2sy/arcode-opensource/ci.yml?label=ci)](https://github.com/e2sy/arcode-opensource/actions/workflows/ci.yml)
+[![Linux CI](https://img.shields.io/github/actions/workflow/status/e2sy/arcode-opensource/linux.yml?label=linux)](https://github.com/e2sy/arcode-opensource/actions/workflows/linux.yml)
 [![Downloads](https://img.shields.io/github/downloads/e2sy/arcode-opensource/total?color=brightgreen)](https://github.com/e2sy/arcode-opensource/releases)
+[![Stars](https://img.shields.io/github/stars/e2sy/arcode-opensource?color=yellow)](https://github.com/e2sy/arcode-opensource/stargazers)
+[![Discussions](https://img.shields.io/github/discussions/e2sy/arcode-opensource?color=blueviolet)](https://github.com/e2sy/arcode-opensource/discussions)
 
-**[Download](#download)** · **[Quick start](#quick-start)** · **[The glow-up](#the-glow-up)** · **[Build it](#build-from-source)** · **[FAQ](docs/FAQ.md)**
-
-<sub>*She watches the gate. She does not let it back in.*</sub>
+**[Download](#download)** &nbsp;·&nbsp; **[Quick start](#quick-start)** &nbsp;·&nbsp; **[Feature tour](#feature-tour)** &nbsp;·&nbsp; **[What's new](#whats-new)** &nbsp;·&nbsp; **[Build from source](#build-from-source)** &nbsp;·&nbsp; **[FAQ](#faq)** &nbsp;·&nbsp; **[Docs](#documentation)**
 
 </div>
 
 ---
 
-## What is this?
+## The short version
 
-Arcode is a desktop workspace for code and AI sessions, on **Windows and
-Linux**. It is an Electron shell wrapped around the open-source
-[OpenCode](https://github.com/sst/opencode) engine — bundled with a PTY,
-document previews, offline helpers, and its own CLI, so it runs cold on a clean
-machine.
+Arcode is a desktop workspace for code and AI sessions: an Electron shell around
+the open-source [OpenCode](https://github.com/sst/opencode) engine, bundled with
+a real terminal, document previews, a diff viewer, 25 themes and offline
+helpers — so it runs cold on a clean machine, with no Node.js installed.
 
-Earlier builds were private: hardware-locked, activation-gated, 24-hour trial.
-**This repo is the unshackled release.** Gate gone, source readable, build
-reproducible.
+The earlier private builds were hardware-locked, activation-gated and on a
+24-hour trial. This repository is the unshackled release: gate removed, source
+readable, build reproducible.
 
-| | Back then | Right now |
+|  | Private builds | This repository |
 | --- | --- | --- |
 | Activation | Key or 24h trial, HWID-bound | None — the window opens |
 | Licensing service | Required at startup + heartbeat | Never contacted |
-| Source | Obfuscated public bundle | Readable in `src/desktop` |
+| Source | Obfuscated bundle | Readable `src/desktop` |
 | Keys in tree | Ed25519 pair + license DB | None |
 | Installer | Gated | Plain per-user installer, no admin |
-| Shield / egress | 404 on a wrong-prefix engine | Self-healing prefix fallback |
+| Egress prefix | Hardcoded — 404 on mismatch | Self-healing `/_arcodeapp/*` fallback |
+| Platforms | Windows x64 | Windows x64 · Linux x64 & arm64 |
+
+---
+
+## Feature tour
+
+| | Feature | What you get |
+| --- | --- | --- |
+| 🤖 | **AI sessions** | OpenCode engine wired into the desktop shell — streaming replies, tool calls, session history, model switching. |
+| 💻 | **Terminal** | Ghostty web terminal backed by `@lydell/node-pty` — tabs, splits, full ANSI colour. |
+| 📄 | **Document previews** | In-app preview and edit for `.docx`, `.xlsx` and `.pptx`, rendered with bundled WebAssembly engines. |
+| 🎨 | **25 themes** | 17 dark and 8 light palettes — Aurora, Graphite, Ink, Lagoon, Neon, Vapor, Midnight, Phosphor, Paper, Sakura, Porcelain and more. |
+| 🔀 | **Diff & Git** | Integrated diff viewer and Git status inside the workspace. |
+| 🛡️ | **Egress Shield** | Engine-backed egress actions (Tor, WireProxy, warp, harvest) on `/_arcodeapp/*` routes, with prefix fallback when an engine speaks the legacy route. |
+| ⚡ | **Offline helpers** | Windows builds ship Tor, WireProxy and curl-impersonate in `deps/`, plus `freebuff` helpers in `freebuff/`. |
+| 🧩 | **Readable source** | The main bundle is the source of truth — no obfuscation, no loader, no hidden layer. |
+
+---
+
+## What's new
+
+### Linux — a first-class portable tree
+
+Not a wrapper, not "download Electron yourself". The Linux build ships the same
+shape as Windows: launcher + Electron runtime + `desktop-pkg` + `VERSION`,
+nothing needs root.
+
+- **[`scripts/build-linux.sh`](scripts/build-linux.sh)** stages `src/desktop`, unpacks Electron 44.9.1 for `linux-x64`/`linux-arm64`, installs production dependencies, resolves the engine, patches and verifies.
+- **[`launcher/linux/arcode`](launcher/linux/arcode)** resolves symlinks, chooses a sandbox mode from setuid/`unprivileged_userns_clone`, detects Wayland, and adds `--disable-dev-shm-usage` on small `/dev/shm`.
+- **[`scripts/verify-linux.sh`](scripts/verify-linux.sh)** mirrors `verify.ps1` for the Linux layout — launcher `sh -n`, exec bits, engine hash, desktop entry, AppStream id, engine/chunk pairing.
+- **[`scripts/package-release-linux.sh`](scripts/package-release-linux.sh)** produces `.tar.gz`, optional `.deb` and optional `.AppImage`, and merges checksums into `release/SHA256SUMS.txt`.
+- **[`installer/linux/`](installer/linux/install.sh)** adds a rootless installer, uninstaller path, `ai.arcode.desktop` entry, hicolor 32–256 icons, and AppStream metadata.
+- **[`.github/workflows/linux.yml`](.github/workflows/linux.yml)** runs source checks on `ubuntu-24.04` and builds the x64 tarball in CI.
+- Docs: [`docs/BUILDING-LINUX.md`](docs/BUILDING-LINUX.md), [`docs/INSTALL-LINUX.md`](docs/INSTALL-LINUX.md).
+
+### The engine finds itself
+
+No more `spawn .../opencode-cli ENOENT`. **[`scripts/fetch-engine.mjs`](scripts/fetch-engine.mjs)**
+resolves the Linux engine from the first source that answers:
+
+1. `--from <file>` — explicit binary
+2. `vendor/opencode-cli-linux-<arch>` — hand-placed binary
+3. npm `opencode-linux-<arch>` — official build, integrity checked
+4. [`sst/opencode`](https://github.com/sst/opencode) release asset — fallback
+
+It writes `opencode-cli`, `.version` and `.hash` next to each other, and
+`build-linux.sh` fails instead of producing a tree that dies on first session.
+
+### Stock-engine service shim (issue #5)
+
+The desktop shell starts its backend with `opencode serve --service` and waits
+for a `service.json` registration. Only the fork CLI implements that contract.
+The published npm engine (`opencode-linux-x64` 1.19.6) has plain `serve` — given
+`--service`, it prints help text and exits 1.
+
+**[`packaging/stock-engine-service.js`](packaging/stock-engine-service.js)** is
+the compat module. The patcher checks the staged engine for `--service` and
+swaps it into the service chunk when the flag is absent:
+
+| Engine in `resources/` | Result |
+| --- | --- |
+| accepts `--service` (fork CLI) | fork client kept — Windows tree untouched |
+| no `--service` (npm build) | shim installed: `serve --hostname 127.0.0.1 --port 0`, URL read from stdout, recorded in `service.json` |
+| absent | patch state `no-engine`; build fails with the fetch command |
+
+The shim keeps the module surface the shell imports (`Service`, `discover`,
+`ensure`, `stop`, `headers`, `fallback`) and reuses a service by pid +
+reachability instead of the fork-only `/api/info` probe.
+
+```bash
+node scripts/apply-opensource-patch.mjs build/linux/arcode            # detect + install
+node scripts/apply-opensource-patch.mjs build/linux/arcode --check    # report only
+node scripts/test-service-shim.mjs                                    # detection + spawn/stop
+```
+
+[`scripts/test-service-shim.mjs`](scripts/test-service-shim.mjs) covers
+detection, idempotence, discovery (dead pid, unreachable URL, live service) and
+spawn/stop against a stub engine; `verify-linux.sh` fails the build on any
+engine/chunk mismatch.
+
+### The build checks everything
+
+- **[`scripts/check-repo.mjs`](scripts/check-repo.mjs)** — required files, local markdown links, npm script wiring, no keys/license-server material, no tracked file over 100 MB, source bundle gate state, egress route parity, no placeholder markers.
+- **[`scripts/apply-opensource-patch.mjs`](scripts/apply-opensource-patch.mjs)** — `--check`, `--dry-run`, `--json`, idempotent, deterministic.
+- **CI** — `ci.yml` and `linux.yml` both green on `main`; Linux build job asserts the tarball carries `node-pty` and `opencode-cli`.
+
+Full history: [`CHANGELOG.md`](CHANGELOG.md).
+
+---
 
 ## Download
 
-Grab a build from **[Releases](https://github.com/e2sy/arcode-opensource/releases/latest)**.
+### Windows x64
 
-| Artifact | Size | Reach for it when |
+Grab the latest from **[Releases](https://github.com/e2sy/arcode-opensource/releases/latest)**:
+
+| File | Size | Use it for |
 | --- | --- | --- |
-| `arcode-opensource-setup.exe` | ~289 MB | You want a normal install into `%LOCALAPPDATA%\Programs\Arcode`, Start-menu entry, uninstaller |
-| `arcode-opensource-2027.2.21.21-v2-beta-win-x64.zip` | ~392 MB | You want portable — extract anywhere, run `arcode.exe` |
-| `arcode-opensource-2027.2.21.21-v2-beta-linux-x64.tar.gz` | ~300 MB | You are on Linux, extract anywhere and run `./arcode` |
-| `arcode-opensource-2027.2.21.21-v2-beta-linux-x64.deb` | ~300 MB | You want a system install to `/opt/arcode` |
-| `SHA256SUMS.txt` | < 1 KB | You want to check the bytes before you trust them |
+| `arcode-opensource-setup.exe` | 289 MB | Per-user installer — Start-menu entry, uninstaller, no admin |
+| `arcode-opensource-2027.2.21.21-v2-beta-win-x64.zip` | 392 MB | Portable tree — run from a folder or USB stick |
+| `SHA256SUMS.txt` | 213 B | Verify the download before you run it |
 
-```powershell
-Get-FileHash .\arcode-opensource-setup.exe -Algorithm SHA256
-# compare with SHA256SUMS.txt
+No code-signing certificate is attached to the builds, so SmartScreen may show
+a reputation prompt on first launch. Compare the file's SHA-256 with
+`SHA256SUMS.txt` or check the release page.
+
+### Linux x64 / arm64
+
+Linux artifacts are produced by the [`linux` workflow](.github/workflows/linux.yml)
+(`arcode-linux-x64` artifact on `main`) and by the packaging script — they are
+not attached to the GitHub Release page yet.
+
+```bash
+git clone https://github.com/e2sy/arcode-opensource.git
+cd arcode-opensource
+bash scripts/build-linux.sh          # stage + Electron + deps + engine + patch + verify
+./build/linux/arcode/arcode          # run it
 ```
 
-> SmartScreen may bark — the binaries are unsigned. That is normal for an
-> independent build. The checksums are the truth.
+Prefer it on your menu and `PATH`? Install rootless:
+
+```bash
+bash installer/linux/install.sh --from build/linux/arcode
+```
+
+Build an artifact to share:
+
+```bash
+bash scripts/package-release-linux.sh              # .tar.gz
+bash scripts/package-release-linux.sh --deb        # .deb (needs dpkg-deb)
+bash scripts/package-release-linux.sh --appimage   # .AppImage (needs appimagetool)
+```
+
+---
 
 ## Quick start
 
-**Portable**
+### Windows
 
-```powershell
-Expand-Archive .\arcode-opensource-2027.2.21.21-v2-beta-win-x64.zip -DestinationPath .\arcode
-.\arcode\arcode.exe
-```
+1. Run `arcode-opensource-setup.exe`, or extract the portable zip anywhere.
+2. Launch **Arcode** (`arcode.exe` in the portable tree).
+3. First window opens straight into the workspace — no key prompt, no login gate.
 
-**Installed**
+### Linux
 
-```powershell
-.\arcode-opensource-setup.exe
-```
-
-Either way: workspace, no key field, no countdown.
-
-**Linux**
+Requirements: any glibc distro (x64 or arm64), Node.js 22+, `tar`, `gzip`,
+`curl`, `unzip` (or `python3`), and build tools for native `node-pty`.
 
 ```bash
-mkdir -p ~/.local/lib
-tar -xzf arcode-opensource-2027.2.21.21-v2-beta-linux-x64.tar.gz -C ~/.local/lib/arcode
-~/.local/lib/arcode/arcode
+# Debian / Ubuntu
+sudo apt-get install -y build-essential python3 curl unzip tar gzip coreutils dpkg-dev appstream
+
+# Fedora
+sudo dnf install -y gcc gcc-c++ make python3 curl unzip tar gzip coreutils dpkg appstream
 ```
 
-No root, no `.deb` needed. For a menu entry, icons and a `PATH` symlink:
+Then:
 
 ```bash
-bash installer/linux/install.sh --from ~/.local/lib/arcode
+git clone https://github.com/e2sy/arcode-opensource.git
+cd arcode-opensource
+bash scripts/build-linux.sh
+./build/linux/arcode/arcode
 ```
 
-The installer also resolves the engine binary into the tree. If a tree was
-built before the engine step existed and sessions fail with
-`spawn .../opencode-cli ENOENT`, repair it in place:
+`scripts/build-linux.sh` flags worth knowing:
 
-```bash
-node scripts/fetch-engine.mjs --target ~/.local/lib/arcode/desktop-pkg/resources
-```
-
-Full details: [docs/INSTALL-LINUX.md](docs/INSTALL-LINUX.md).
-
-## System requirements
-
-- Windows 10 or 11, x64
-- Linux x64 or arm64, glibc distro (X11 or Wayland)
-- ~1.2 GB free after install (the engine is ~215 MB unpacked)
-- 8 GB RAM recommended
-- No Node.js to run; Node 22+ only to build
-
-## The glow-up
-
-The old gate lived in the Electron main bundle. We cut it at the entry points
-and folded the version-locked branches into constants. Exact anchors in
-[`docs/PATCHING.md`](docs/PATCHING.md).
-
-```js
-// Before — ran on app.whenReady(), blocked the window until licensed
-async function Wt(e={}){if(v.getVersion().startsWith(`2027.`)||!Fe())return;
-  /* status -> activation dialog -> heartbeat -> quit on cancel */
-  ...
-}
-
-// After — returns immediately. Body unreachable.
-async function Wt(e={}){return;/* arcode-open-source: no license gate */
-```
-
-Also dropped or folded:
-
-- License IPC registration (`license-status`, `license-activate`, `license-trial`, …) — skipped.
-- The three `2027.x` behaviour branches — unconditional. The app no longer
-  reads its own version string to decide what it is.
-- No obfuscation, no embedded key, no cache salt, no license server, no DB, no
-  test TLS material.
-
-The dormant license class is still in the bundle as dead code. Nothing reaches
-it; `scripts/verify.ps1` proves that.
-
-### The 404 that got served
-
-The Shield dialog used to die on `HTTP 404` when the running engine answered to
-the legacy `/_olliecode/*` prefix instead of `/_arcodeapp/*`. The engine was
-fine; the renderer had no plan B.
-
-Now the fetch helper normalises the base URL to its origin and retries the
-alternate prefix on an empty 404. One failed hop, one clean retry, no dialog
-full of red.
-
-## Verify it yourself
-
-```powershell
-# runtime + source tree
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\verify.ps1
-
-# repo health: links, files, secrets, sizes, gate state, egress fallback
-node scripts\check-repo.mjs
-
-# patcher self-check — 0 when already gate-free
-node scripts\apply-opensource-patch.mjs src\desktop --check
-```
-
-```
-== Bundle gate state
-  [ok]   app bundle: startup gate returns immediately
-  [ok]   src bundle: open-source marker present
-== No secrets or license-server material
-  [ok]   no private keys, issued licenses, or license caches in tree
-== Egress route parity
-  [ok]   renderer calls /_arcodeapp/*
-  [ok]   renderer retries alternate egress prefix on 404
-  [ok]   engine serves all 13 /_arcodeapp/* routes
-== Source tree parity
-  [ok]   app and src main bundles are identical
-OPEN-SOURCE VERIFY: PASS
-```
-
-Linux has the same checks with the Linux layout on top:
-
-```bash
-bash scripts/verify-linux.sh                              # source tree
-bash scripts/verify-linux.sh --app build/linux/arcode     # staged tree
-node scripts/check-repo.mjs
-```
-
-```
-== Bundle gate state
-  [ok]   src bundle: startup gate returns immediately
-  [ok]   src bundle: node --check passed
-== Runtime payload
-  [ok]   present: desktop-pkg/resources/opencode-cli.version
-== Executable bits
-  [ok]   executable: arcode
-  [ok]   executable: electron/electron
-== Launcher syntax
-  [ok]   launcher parses under sh
-== Engine integrity
-  [ok]   opencode-cli sha256 matches .hash (aab0a58cd7fc5a1f...)
-  [ok]   engine version recorded: 1.19.6
-== Desktop integration
-  [ok]   AppStream id matches desktop file
-LINUX VERIFY: PASS
-```
-
-## Repository layout
-
-```
-arcode-opensource/
-├─ src/desktop/          Readable application source
-│  ├─ package.json       Electron entry declaration
-│  ├─ out/main/          Main bundle (window, IPC, PTY, themes, updater)
-│  ├─ out/preload/       contextBridge preload
-│  ├─ out/renderer/      SPA: HTML, JS chunks, CSS, fonts, wasm previews
-│  └─ resources/         CLI engine + integrity hash + icons
-├─ docs/assets/          Artwork used by this README
-├─ app/                  Staged portable runtime (git-ignored)
-├─ scripts/
-│  ├─ apply-opensource-patch.mjs   Deterministic gate removal
-│  ├─ check-repo.mjs               Repo health + egress parity/fallback
-│  ├─ inventory.mjs                Source inventory
-│  ├─ verify.ps1                   Gate/secret/payload/route verification
-│  ├─ build.ps1                    stage → patch → verify → installer → zip
-│  ├─ package-release.ps1          Portable zip + SHA256SUMS.txt
-│  ├─ build-linux.sh               stage → deps → engine → patch → verify
-│  ├─ verify-linux.sh              Linux tree: gate, bits, engine hash, desktop entry
-│  ├─ package-release-linux.sh     tar.gz / deb / AppImage + merged checksums
-│  └─ fetch-engine.mjs             Resolve the Linux engine binary (vendor, npm, GitHub)
-├─ launcher/linux/       POSIX sh launcher (sandbox, Wayland, engine seed)
-├─ installer/            Inno Setup definition + installer/linux (install.sh, .desktop)
-├─ docs/                 Architecture, building, patching, security, FAQ, troubleshooting
-├─ release/              Built installer, zip, checksums (binaries git-ignored)
-└─ .github/              CI workflow, issue/PR templates
-```
-
-### Why the big binaries are not in git
-
-Three files bust GitHub's 100 MB ceiling:
-
-| File | Size |
+| Flag | Effect |
 | --- | --- |
-| `app/electron/electron.exe` | ~235 MB |
-| `app/desktop-pkg/resources/opencode-cli.exe` | ~258 MB |
-| `app/freebuff/freebuff.exe` | ~127 MB |
+| `--arch arm64` | cross-stage for arm64 |
+| `--skip-electron` | no Electron download (reuse cached runtime) |
+| `--skip-engine` | skip engine resolution |
+| `--engine-from <file>` | use a specific engine binary |
+| `--engine-source npm\|github` | pin the engine source |
 
-They ship through Releases. Git tracks the readable parts — ~3,600 files,
-~94 MB of actual source.
+Offline machines: drop a Linux build at `vendor/opencode-cli-linux-x64` (or
+`-arm64`) before building, or copy one from a machine that has it. The launcher
+also seeds the binary from an `opencode` on `PATH`, and
+`installer/linux/install.sh` resolves it into an installed tree.
+
+---
 
 ## Build from source
 
-Windows 10/11 x64, Node.js 22+, PowerShell 5.1+, optionally
-[Inno Setup 6](https://jrsoftware.org/isinfo.php) for the installer.
+### Windows
+
+Requirements: Windows 10/11 x64, Node.js 22+, PowerShell 5.1+, optionally Inno
+Setup 6 for the installer.
 
 ```powershell
-git clone https://github.com/e2sy/arcode-opensource.git
-cd arcode-opensource
-
-# 1. app/ is not in git — extract the portable zip from Releases into app/
-
-# 2. Patch + verify
 node scripts\apply-opensource-patch.mjs app
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\verify.ps1
-
-# 3. Full build
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build.ps1
-
-# 4. Or just the archive + checksums
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package-release.ps1
 ```
 
-Details and flags: [`docs/BUILDING.md`](docs/BUILDING.md).
+`app/` holds binaries over GitHub's 100 MB file limit, so it lives in the
+Release archive rather than git. Extract the portable zip into `app/` first.
+More: [`docs/BUILDING.md`](docs/BUILDING.md).
 
-**Linux** — any glibc distro, Node.js 22+, `tar`, `curl`, `unzip` (or
-`python3`), and build tools for the native PTY module:
+### Verify it yourself
 
-```bash
-git clone https://github.com/e2sy/arcode-opensource.git
-cd arcode-opensource
-
-# 1. Stage + resolve the engine + dependencies + patch + verify
-bash scripts/build-linux.sh
-
-# 2. Run it
-./build/linux/arcode/arcode
-
-# 3. Or install to ~/.local (menu entry, icons, PATH symlink)
-bash installer/linux/install.sh --from build/linux/arcode
-
-# 4. Package a release artifact
-bash scripts/package-release-linux.sh --deb
+```powershell
+# Windows
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\verify.ps1
+node scripts\check-repo.mjs
+node scripts\apply-opensource-patch.mjs src\desktop --check
 ```
 
-`build-linux.sh` downloads Electron 44.9.1 and the engine
-(`opencode-linux-<arch>` from npm, integrity checked), so the first build needs
-network access. Offline: put Electron in `vendor/electron/` and a Linux engine
-at `vendor/opencode-cli-linux-<arch>`. Details and flags:
-[`docs/BUILDING-LINUX.md`](docs/BUILDING-LINUX.md).
+```bash
+# Linux
+bash scripts/verify-linux.sh                                  # source tree
+bash scripts/verify-linux.sh --app build/linux/arcode         # staged tree
+node scripts/check-repo.mjs
+node scripts/test-service-shim.mjs
+node scripts/apply-opensource-patch.mjs src/desktop --check
+```
+
+Expected tail:
+
+```text
+== Engine service contract
+  [ok]   service shim source present
+  [ok]   stock engine; service chunk carries the shim
+LINUX VERIFY: PASS
+
+REPO CHECK: PASS
+SERVICE SHIM: PASS
+```
+
+### How the tree is laid out
+
+```text
+arcode/
+├─ arcode / arcode.exe        launcher (POSIX sh on Linux, .NET shim on Windows)
+├─ electron/                  stock Electron 44.9.1 runtime (+ license texts)
+├─ desktop-pkg/               the app
+│  ├─ out/main/               main process bundle + code-split chunks
+│  ├─ out/preload/            contextBridge preload (index.cjs)
+│  ├─ out/renderer/           SPA: HTML, JS chunks, CSS, fonts, wasm previews
+│  ├─ resources/              engine binary + version + hash + icons
+│  └─ node_modules/           runtime deps (@lydell/node-pty, ...)
+├─ deps/                      Windows-only offline helpers (Tor, WireProxy, ...)
+├─ freebuff/                  Windows-only auxiliary engine (freebuff.exe, ...)
+└─ VERSION
+```
+
+- `app/` (the staged Windows runtime), `deps/`, `freebuff/`, Electron and the engine binaries are **not in git** — they ship through Releases or are fetched by build scripts.
+- The source of truth is [`src/desktop/`](src/desktop/package.json). Entry points: `out/main/index.js`, `out/preload/index.cjs`, `out/renderer/index.html`.
+- Trust boundaries and what runs with which rights: [`docs/SECURITY-MODEL.md`](docs/SECURITY-MODEL.md).
+
+---
 
 ## Tech stack
 
-| Layer | What it is |
+| Layer | Technology |
 | --- | --- |
-| Shell | Electron 44.9.1 (Chromium), ESM main, `contextBridge` preload |
-| UI | SPA bundle, custom themes, bundled fonts |
-| Engine | `opencode-cli.exe` (OpenCode, MIT) with SHA-256 check |
-| Terminal | `@lydell/node-pty` PTY service |
-| Search | `freebuff.exe`, `rg.exe`, `tree-sitter.wasm` |
-| Offline helpers | Tor, WireProxy, curl-impersonate |
-| Previews | WebAssembly DOCX / PPTX / XLSX engines |
-| Launcher | Small .NET Win32 shim (`arcode.exe`) / POSIX `sh` script (`launcher/linux/arcode`) |
-| Packaging | Inno Setup 6 + Windows `tar.exe` / `tar` + optional `dpkg-deb` and `appimagetool` |
-| Engine (Linux) | `opencode-cli` from `opencode-linux-<arch>` (npm), SHA-256 checked |
+| Shell | Electron 44.9.1 (Chromium), contextBridge preload |
+| Engine | OpenCode CLI (MIT) — fork build on Windows, stock npm `opencode-linux-<arch>` 1.19.6 on Linux via service shim |
+| Terminal | `ghostty-web` + `@lydell/node-pty` 1.2.0-beta.12 |
+| Previews | Bundled WebAssembly for `.docx`, `.xlsx`, `.pptx` |
+| Runtime deps | `@zip.js/zip.js`, `ffi-rs`, `electron-context-menu`, `electron-log`, `electron-updater`, `lighthouse` |
+| Build | Node.js ≥22, npm, bash (Linux) / PowerShell 5.1 (Windows), Inno Setup 6 optional |
+| License | MIT |
 
-More: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) and
-[`docs/SOURCE-MAP.md`](docs/SOURCE-MAP.md).
+---
+
+## On the bench
+
+Nothing here is shipped yet — this is the roadmap, not a changelog entry.
+
+<img src="docs/assets/roadmap-mockup.jpg" alt="Arcode UI refresh concept: mica titlebar, command palette, Theme Studio, aurora backdrop, telemetry HUD" width="900" />
+
+*Concept render of the planned UI refresh: mica titlebar, `Ctrl+K` command
+palette, Theme Studio, aurora backdrop and a bottom telemetry HUD.*
+
+- **UI refresh** — mica/acrylic titlebar (Windows 11), `Ctrl+K` command palette over sessions/projects/models/themes, live Theme Studio with import/export, aurora backdrop layer, bottom HUD (quota ring, tok/s, cost tokens).
+- **Session Replay** — scrub through a session's steps, diffs and file state like a timeline.
+- **Mobile companion** — a host-client PWA: sessions, chat, terminal and HUD on a phone against an engine running on a desktop or homelab box, wrapped later with Capacitor.
+
+---
+
+## Documentation
+
+| Doc | What's inside |
+| --- | --- |
+| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Process chain, launcher, shell, engine, IPC, update path |
+| [`docs/PATCHING.md`](docs/PATCHING.md) | Every anchor the patch changes, and why |
+| [`docs/BUILDING.md`](docs/BUILDING.md) | Windows build from scratch |
+| [`docs/BUILDING-LINUX.md`](docs/BUILDING-LINUX.md) | Linux build, engine contract, launcher flags, troubleshooting |
+| [`docs/INSTALL-LINUX.md`](docs/INSTALL-LINUX.md) | Rootless and system-wide install |
+| [`docs/RELEASING.md`](docs/RELEASING.md) | Release checklist and artifacts |
+| [`docs/SECURITY-MODEL.md`](docs/SECURITY-MODEL.md) | Trust boundaries and what runs with which rights |
+| [`docs/FAQ.md`](docs/FAQ.md) | Licensing, downloads, building, privacy |
+| [`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md) | Common errors and fixes |
+| [`docs/SOURCE-MAP.md`](docs/SOURCE-MAP.md) | Where every feature lives in the bundle |
+| [`CHANGELOG.md`](CHANGELOG.md) | Everything that changed, per PR/issue |
+| [`SECURITY.md`](SECURITY.md) | How to report a vulnerability privately |
+| [`CONTRIBUTING.md`](CONTRIBUTING.md) | How to send a patch that passes |
+
+---
+
+## Repository map
+
+| Path | What it is |
+| --- | --- |
+| [`src/desktop/`](src/desktop/package.json) | Readable app source + bundled assets |
+| [`scripts/apply-opensource-patch.mjs`](scripts/apply-opensource-patch.mjs) | Gate removal + stock-engine shim installer |
+| [`scripts/check-repo.mjs`](scripts/check-repo.mjs) | Repository health checks |
+| [`scripts/fetch-engine.mjs`](scripts/fetch-engine.mjs) | Linux engine resolver (vendor → npm → GitHub) |
+| [`scripts/test-service-shim.mjs`](scripts/test-service-shim.mjs) | Service-shim contract tests |
+| [`scripts/verify.ps1`](scripts/verify.ps1) · [`scripts/verify-linux.sh`](scripts/verify-linux.sh) | Runtime verification |
+| [`scripts/build.ps1`](scripts/build.ps1) · [`scripts/build-linux.sh`](scripts/build-linux.sh) | Full builds |
+| [`scripts/package-release.ps1`](scripts/package-release.ps1) · [`scripts/package-release-linux.sh`](scripts/package-release-linux.sh) | Release artifacts |
+| [`packaging/stock-engine-service.js`](packaging/stock-engine-service.js) | Stock-engine service shim |
+| [`launcher/linux/arcode`](launcher/linux/arcode) | POSIX launcher |
+| [`installer/`](installer/linux/install.sh) | Inno Setup definition + Linux installer, `.desktop`, AppStream |
+| [`.github/workflows/`](.github/workflows/linux.yml) | `ci.yml` + `linux.yml` |
+| [`docs/`](docs/BUILDING-LINUX.md) | Documentation and assets |
+
+---
 
 ## FAQ
 
-Full set in [`docs/FAQ.md`](docs/FAQ.md). Troubleshooting in
-[`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md). Security model in
-[`docs/SECURITY-MODEL.md`](docs/SECURITY-MODEL.md).
+**Do I need a license key?**
+No. No key, no activation, no trial, no licensing phone-home. The app opens
+straight into the workspace.
 
-**Do I need a key?** No. No key, no activation, no trial, no phone-home.
+**Wasn't Arcode a paid app?**
+An earlier build was licensed per machine with a 24-hour trial. This repository
+is the open-source release of the same application; the licensed build and its
+license server are not part of it.
 
-**Will it expire?** No. The expiry path is unreachable.
+**Why is there still licensing code in the bundle?**
+The dormant class stays as unreachable dead code rather than rewriting
+minified chunks. `verify.ps1` and `check-repo.mjs` assert nothing reaches it.
 
-**Same app as the paid one?** Same app, gate removed, source included.
+**Does it need Node.js or any runtime installed?**
+No. Electron and the engine ship inside the app folder.
 
-**Why is the main bundle minified?** It is the shipped Rolldown output, kept
-byte-identical to the release so the patch stays verifiable. Readable, diffable,
-not obfuscated.
+**Does it work on Linux?**
+Yes — x64 and arm64, portable tree, rootless installer, `.desktop` + AppStream
+entry, and CI builds the tarball. See [`docs/BUILDING-LINUX.md`](docs/BUILDING-LINUX.md).
 
-**Can I build the engine?** `opencode-cli.exe` is upstream OpenCode (MIT).
-Upstream supports building it; this repo ships the prebuilt binary plus its hash.
+**What about macOS?**
+Not shipped. The renderer is browser tech, so a future port is mostly packaging
+— but no macOS build exists today.
 
-**Does it phone home?** The licensing service is gone. Normal update checks and
-engine feature calls remain.
-
-**Can I contribute?** Yes — [`CONTRIBUTING.md`](CONTRIBUTING.md). Keep verify green.
-
-**Does it run on Linux?** Yes — x64 and arm64, glibc distros, X11 or Wayland.
-Portable tarball, `.deb`, AppImage, and a rootless installer are built by
-`scripts/build-linux.sh` + `scripts/package-release-linux.sh`. See
-[`docs/INSTALL-LINUX.md`](docs/INSTALL-LINUX.md). The Windows-only pieces
-(`deps/`, `freebuff/`) are not in the Linux tree; the engine, PTY, previews,
-themes and CLI are.
-
-**Linux fails with `spawn .../opencode-cli ENOENT`?** The engine binary was not
-staged. Run `node scripts/fetch-engine.mjs --target <tree>/desktop-pkg/resources`,
-or rebuild with `scripts/build-linux.sh`. Fixed in issue #3.
-
-**Linux says `Server process exited with code 1` and prints CLI help?** The tree
-carries the npm engine, which has plain `serve` and no `--service` flag, while
-the shell's service client asks for the fork contract. The patcher detects that
-and installs `packaging/stock-engine-service.js` in place of the service chunk:
+**Linux prints `Server process exited with code 1` with CLI help text.**
+The tree carries the npm engine, which has plain `serve` and no `--service`
+flag, while the shell's service client expects the fork contract. Re-run the
+patcher on the tree:
 
 ```bash
 node scripts/apply-opensource-patch.mjs ~/.local/lib/arcode
 bash scripts/verify-linux.sh --app ~/.local/lib/arcode
 ```
 
-A fork engine keeps the original client; a stock engine gets the shim. See
-[`docs/BUILDING-LINUX.md`](docs/BUILDING-LINUX.md#engine-cli-contract). Fixed in
-issue #5.
+A fork engine keeps the original client; a stock engine gets the shim.
+
+**Linux fails with `spawn .../opencode-cli ENOENT`.**
+Run `node scripts/fetch-engine.mjs --target <tree>/desktop-pkg/resources`, or
+rebuild with `scripts/build-linux.sh`.
+
+**SmartScreen warned me. Is it safe?**
+The binaries are unsigned, so SmartScreen shows a reputation prompt for a new
+publisher. Compare the file's SHA-256 with `SHA256SUMS.txt`.
+
+More answers: [`docs/FAQ.md`](docs/FAQ.md) and [`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md).
+
+---
+
+## Security
+
+- **No licensing phone-home.** `/api/activate`, `/api/trial`, `/api/validate` are never called from the bundle.
+- **No secrets in the repository.** No signing keys, no issued-license database, no test TLS material — `check-repo.mjs` and CI fail if any appear.
+- **Engine integrity.** `opencode-cli` matches its recorded SHA-256; `verify-linux.sh` and `verify.ps1` check it.
+- **Source parity.** Staged and source main bundles are byte-identical; Linux verify checks the pairing and the engine/chunk contract.
+- **Report a vulnerability privately** — use the Security tab → private advisory. Details in [`SECURITY.md`](SECURITY.md).
+
+---
 
 ## Contributing
 
-- Bugs and ideas: issues, using the templates in `.github/ISSUE_TEMPLATE/`.
-- PRs: one topic each; the template asks for verification output.
-- Security: private advisory, see [`SECURITY.md`](SECURITY.md).
-- People: [`CONTRIBUTORS.md`](CONTRIBUTORS.md).
+PRs welcome. Read [`CONTRIBUTING.md`](CONTRIBUTING.md); keep `verify`,
+`check-repo.mjs` and, on Linux, `test-service-shim.mjs` green. Issues get a
+template — OS, version, steps, and exported debug logs.
 
-Read the [Code of Conduct](CODE_OF_CONDUCT.md) and
-[`CONTRIBUTING.md`](CONTRIBUTING.md) first.
+Feature ideas and show-and-tell live in
+[Discussions](https://github.com/e2sy/arcode-opensource/discussions). A full
+project report (architecture, patch, verification, security posture) is posted
+there as a pinned reference.
+
+---
 
 ## License
 

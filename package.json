@@ -15,7 +15,7 @@
     "release:archive": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package-release.ps1",
     "build:linux": "bash scripts/build-linux.sh",
     "engine:linux": "node scripts/fetch-engine.mjs --target build/linux/arcode/desktop-pkg/resources",
-  "test:service-shim": "node scripts/test-service-shim.mjs",
+    "test:service-shim": "node scripts/test-service-shim.mjs",
     "verify:linux": "bash scripts/verify-linux.sh",
     "release:linux:archive": "bash scripts/package-release-linux.sh",
     "install:linux": "bash installer/linux/install.sh"
