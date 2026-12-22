@@ -26,18 +26,24 @@ const FORBIDDEN_NAMES = new Set([
 const FORBIDDEN_DIRS = new Set(['license-server'])
 const MAX_BYTES = 100 * 1024 * 1024
 const SKIP_DIRS = new Set(['.git', 'node_modules', 'app'])
-const TEXT_EXT = new Set(['.md', '.js', '.mjs', '.cjs', '.json', '.yml', '.yaml', '.ps1', '.iss', '.txt'])
+const TEXT_EXT = new Set(['.md', '.js', '.mjs', '.cjs', '.json', '.yml', '.yaml', '.ps1', '.iss', '.txt', '.sh'])
 
 const REQUIRED = [
   'README.md', 'LICENSE', 'CONTRIBUTING.md', 'CODE_OF_CONDUCT.md',
   'SECURITY.md', 'CHANGELOG.md', 'THIRD_PARTY_NOTICES.md', 'package.json',
   'scripts/apply-opensource-patch.mjs', 'scripts/check-repo.mjs',
   'scripts/build.ps1', 'scripts/verify.ps1', 'scripts/package-release.ps1',
+  'scripts/build-linux.sh', 'scripts/verify-linux.sh',
+  'scripts/package-release-linux.sh',
+  'launcher/linux/arcode',
   'installer/arcode-opensource.iss',
-  'docs/ARCHITECTURE.md', 'docs/BUILDING.md', 'docs/PATCHING.md', 'docs/RELEASING.md',
+  'installer/linux/ai.arcode.desktop', 'installer/linux/ai.arcode.desktop.metainfo.xml',
+  'installer/linux/install.sh',
+  'docs/ARCHITECTURE.md', 'docs/BUILDING.md', 'docs/BUILDING-LINUX.md',
+  'docs/INSTALL-LINUX.md', 'docs/PATCHING.md', 'docs/RELEASING.md',
   'src/desktop/package.json', 'src/desktop/out/main/index.js',
   'src/desktop/out/preload/index.cjs', 'src/desktop/out/renderer/index.html',
-  '.github/workflows/ci.yml',
+  '.github/workflows/ci.yml', '.github/workflows/linux.yml',
 ]
 
 const args = process.argv.slice(2)

@@ -7,6 +7,24 @@ application's own version scheme (see `app/VERSION`).
 
 ### Added
 
+- **Linux support** (`feat/linux-support`, closes issue #1).
+  - `scripts/build-linux.sh` stages `src/desktop` into a portable tree, unpacks
+    Electron 44.9.1 for `linux-x64`/`linux-arm64`, installs production
+    dependencies, patches, and verifies.
+  - `scripts/verify-linux.sh` mirrors `verify.ps1` for the Linux layout and adds
+    launcher `sh -n`, executable-bit, engine-hash, desktop-entry and AppStream
+    checks.
+  - `scripts/package-release-linux.sh` produces `.tar.gz`, optional `.deb` and
+    optional `.AppImage`, and merges `release/SHA256SUMS.txt`.
+  - `launcher/linux/arcode` replaces `arcode.exe`: resolves symlinks, picks a
+    sandbox mode from setuid/`unprivileged_userns_clone`, detects Wayland, and
+    adds `--disable-dev-shm-usage` on small `/dev/shm`.
+  - `installer/linux/` adds a rootless installer, an uninstaller path, the
+    `ai.arcode.desktop` entry, icons for hicolor 32/64/128/256, and AppStream
+    metadata.
+  - `docs/BUILDING-LINUX.md`, `docs/INSTALL-LINUX.md`.
+  - `.github/workflows/linux.yml`: source checks on `ubuntu-24.04` plus a build
+    job that uploads the tarball.
 - `scripts/apply-opensource-patch.mjs` flags: `--check` (exit 1 when the
   bundle still needs patching), `--dry-run` (print planned change set and
   resulting SHA-256), `--json` (machine-readable output).

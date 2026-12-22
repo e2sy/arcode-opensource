@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>ai.arcode.desktop</id>
+
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+
+  <name>Arcode</name>
+  <summary>Open-source desktop workspace for code and AI sessions</summary>
+
+  <description>
+    <p>
+      Arcode is an Electron shell around the open-source OpenCode engine. It
+      bundles a terminal (PTY), document previews, and its own CLI so it runs
+      without network access on a clean machine.
+    </p>
+    <p>
+      This build carries no license gate, no activation step, and no trial
+      timer. Nothing is sent to a license server.
+    </p>
+  </description>
+
+  <launchable type="desktop-id">ai.arcode.desktop</launchable>
+
+  <url type="homepage">https://github.com/e2sy/arcode-opensource</url>
+  <url type="bugtracker">https://github.com/e2sy/arcode-opensource/issues</url>
+
+  <developer id="io.github.e2sy">
+    <name>e2sy</name>
+  </developer>
+
+  <categories>
+    <category>Development</category>
+    <category>IDE</category>
+  </categories>
+
+  <content_rating type="oars-1.1" />
+
+  <releases>
+    <release version="2027.2.21.21" date="2026-12-21" type="stable">
+      <description>
+        <p>First Linux x64 build of the open-source release.</p>
+      </description>
+    </release>
+  </releases>
+</component>

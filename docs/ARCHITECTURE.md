@@ -97,3 +97,38 @@ call is made, and no key is read. Details and exact anchors are in
 Arcode stores user state under the standard Electron `userData` directory
 (`%APPDATA%\arcode-electron` on Windows) and runtime caches under the app's
 own directories. No state is sent to a license server.
+
+## Linux layout
+
+The Linux build keeps the same portable shape; only the launcher and the
+runtime binaries differ.
+
+```
+build/linux/arcode/
+|-- arcode                  POSIX sh launcher (launcher/linux/arcode)
+|-- VERSION
+|-- electron/               Electron 44.9.1 linux-x64 runtime
+`-- desktop-pkg/            Electron app root (package.json -> out/main/index.js)
+    |-- out/main/           Main process bundle
+    |-- out/preload/        contextBridge preload (index.cjs)
+    |-- out/renderer/       SPA: index.html, assets, fonts, wasm
+    |-- resources/          opencode-cli (no .exe), .hash, .version, icons/
+    `-- node_modules/       Runtime npm dependencies, built for linux
+```
+
+Differences from Windows:
+
+| Area | Windows | Linux |
+| --- | --- | --- |
+| Launcher | `arcode.exe` (.NET shim) | `arcode` (`/bin/sh`) |
+| Engine name | `opencode-cli.exe` | `opencode-cli` |
+| Sandbox | OS-managed | setuid `chrome-sandbox` or user namespaces, else `--no-sandbox` |
+| Window | frameless, rounded corners | native decorations; transparency off |
+| State | `%APPDATA%\arcode-electron` | `$XDG_CONFIG_HOME/arcode-electron` |
+| Offline helpers | `deps/`, `freebuff/` | not shipped (Windows binaries) |
+
+`out/main/index.js` already branches on `process.platform` for the CLI binary
+name (`opencode-cli` vs `opencode-cli.exe`), the machine-id source
+(`/etc/machine-id`, `/var/lib/dbus/machine-id`), the config root
+(`$XDG_CONFIG_HOME`), and window transparency, so no bundle patch is needed
+for Linux. The build scripts and the launcher carry the platform work.
