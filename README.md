@@ -49,13 +49,14 @@ readable, build reproducible.
 
 ---
 
-## Screenshot
+## Demo
 
-<img src="docs/assets/app-screenshot.jpg" alt="Arcode desktop workspace: session chat with code blocks and terminal output on the left, session statistics panel on the right, and the status HUD along the bottom" width="900" />
+<img src="docs/assets/arcode-demo.gif" alt="Screen recording of Arcode: welcome composer, session workspace, start menu launch, model connection panel and streamed reply" width="900" />
 
-*The real Arcode window — 1920×1080, captured from the running app: session
-chat, session statistics, `Qoder` / `Freebuff` status, `Shield On`, and the
-appearance theme selector.*
+*46 seconds of the real app, recorded on Windows: the welcome composer, the
+session workspace, `Connected` model handshake and a streamed reply.*
+
+▶ **[Watch the full-quality clip (`docs/assets/arcode-demo.mp4`, 1920×1080, 46 s)](docs/assets/arcode-demo.mp4)**
 
 ---
 
