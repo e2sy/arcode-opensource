@@ -27,8 +27,8 @@ One download. One launch. Straight to the bench.
 
 ## What is this?
 
-Arcode is a Windows desktop workspace for code and AI sessions. It is an
-Electron shell wrapped around the open-source
+Arcode is a desktop workspace for code and AI sessions, on **Windows and
+Linux**. It is an Electron shell wrapped around the open-source
 [OpenCode](https://github.com/sst/opencode) engine — bundled with a PTY,
 document previews, offline helpers, and its own CLI, so it runs cold on a clean
 machine.
@@ -54,8 +54,8 @@ Grab a build from **[Releases](https://github.com/e2sy/arcode-opensource/release
 | --- | --- | --- |
 | `arcode-opensource-setup.exe` | ~289 MB | You want a normal install into `%LOCALAPPDATA%\Programs\Arcode`, Start-menu entry, uninstaller |
 | `arcode-opensource-2027.2.21.21-v2-beta-win-x64.zip` | ~392 MB | You want portable — extract anywhere, run `arcode.exe` |
-| `arcode-opensource-2027.2.21.21-v2-beta-linux-x64.tar.gz` | ~180 MB | You are on Linux, extract anywhere and run `./arcode` |
-| `arcode-opensource-2027.2.21.21-v2-beta-linux-x64.deb` | ~180 MB | You want a system install to `/opt/arcode` |
+| `arcode-opensource-2027.2.21.21-v2-beta-linux-x64.tar.gz` | ~300 MB | You are on Linux, extract anywhere and run `./arcode` |
+| `arcode-opensource-2027.2.21.21-v2-beta-linux-x64.deb` | ~300 MB | You want a system install to `/opt/arcode` |
 | `SHA256SUMS.txt` | < 1 KB | You want to check the bytes before you trust them |
 
 ```powershell
@@ -86,14 +86,23 @@ Either way: workspace, no key field, no countdown.
 **Linux**
 
 ```bash
+mkdir -p ~/.local/lib
 tar -xzf arcode-opensource-2027.2.21.21-v2-beta-linux-x64.tar.gz -C ~/.local/lib/arcode
 ~/.local/lib/arcode/arcode
 ```
 
-Or install it with menu entry and icons, no root needed:
+No root, no `.deb` needed. For a menu entry, icons and a `PATH` symlink:
 
 ```bash
 bash installer/linux/install.sh --from ~/.local/lib/arcode
+```
+
+The installer also resolves the engine binary into the tree. If a tree was
+built before the engine step existed and sessions fail with
+`spawn .../opencode-cli ENOENT`, repair it in place:
+
+```bash
+node scripts/fetch-engine.mjs --target ~/.local/lib/arcode/desktop-pkg/resources
 ```
 
 Full details: [docs/INSTALL-LINUX.md](docs/INSTALL-LINUX.md).
@@ -102,7 +111,7 @@ Full details: [docs/INSTALL-LINUX.md](docs/INSTALL-LINUX.md).
 
 - Windows 10 or 11, x64
 - Linux x64 or arm64, glibc distro (X11 or Wayland)
-- ~1.2 GB free after install
+- ~1.2 GB free after install (the engine is ~215 MB unpacked)
 - 8 GB RAM recommended
 - No Node.js to run; Node 22+ only to build
 
@@ -172,6 +181,33 @@ node scripts\apply-opensource-patch.mjs src\desktop --check
 OPEN-SOURCE VERIFY: PASS
 ```
 
+Linux has the same checks with the Linux layout on top:
+
+```bash
+bash scripts/verify-linux.sh                              # source tree
+bash scripts/verify-linux.sh --app build/linux/arcode     # staged tree
+node scripts/check-repo.mjs
+```
+
+```
+== Bundle gate state
+  [ok]   src bundle: startup gate returns immediately
+  [ok]   src bundle: node --check passed
+== Runtime payload
+  [ok]   present: desktop-pkg/resources/opencode-cli.version
+== Executable bits
+  [ok]   executable: arcode
+  [ok]   executable: electron/electron
+== Launcher syntax
+  [ok]   launcher parses under sh
+== Engine integrity
+  [ok]   opencode-cli sha256 matches .hash (aab0a58cd7fc5a1f...)
+  [ok]   engine version recorded: 1.19.6
+== Desktop integration
+  [ok]   AppStream id matches desktop file
+LINUX VERIFY: PASS
+```
+
 ## Repository layout
 
 ```
@@ -190,8 +226,13 @@ arcode-opensource/
 │  ├─ inventory.mjs                Source inventory
 │  ├─ verify.ps1                   Gate/secret/payload/route verification
 │  ├─ build.ps1                    stage → patch → verify → installer → zip
-│  └─ package-release.ps1          Portable zip + SHA256SUMS.txt
-├─ installer/            Inno Setup definition
+│  ├─ package-release.ps1          Portable zip + SHA256SUMS.txt
+│  ├─ build-linux.sh               stage → deps → engine → patch → verify
+│  ├─ verify-linux.sh              Linux tree: gate, bits, engine hash, desktop entry
+│  ├─ package-release-linux.sh     tar.gz / deb / AppImage + merged checksums
+│  └─ fetch-engine.mjs             Resolve the Linux engine binary (vendor, npm, GitHub)
+├─ launcher/linux/       POSIX sh launcher (sandbox, Wayland, engine seed)
+├─ installer/            Inno Setup definition + installer/linux (install.sh, .desktop)
 ├─ docs/                 Architecture, building, patching, security, FAQ, troubleshooting
 ├─ release/              Built installer, zip, checksums (binaries git-ignored)
 └─ .github/              CI workflow, issue/PR templates
@@ -234,6 +275,32 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package-release.ps1
 
 Details and flags: [`docs/BUILDING.md`](docs/BUILDING.md).
 
+**Linux** — any glibc distro, Node.js 22+, `tar`, `curl`, `unzip` (or
+`python3`), and build tools for the native PTY module:
+
+```bash
+git clone https://github.com/e2sy/arcode-opensource.git
+cd arcode-opensource
+
+# 1. Stage + resolve the engine + dependencies + patch + verify
+bash scripts/build-linux.sh
+
+# 2. Run it
+./build/linux/arcode/arcode
+
+# 3. Or install to ~/.local (menu entry, icons, PATH symlink)
+bash installer/linux/install.sh --from build/linux/arcode
+
+# 4. Package a release artifact
+bash scripts/package-release-linux.sh --deb
+```
+
+`build-linux.sh` downloads Electron 44.9.1 and the engine
+(`opencode-linux-<arch>` from npm, integrity checked), so the first build needs
+network access. Offline: put Electron in `vendor/electron/` and a Linux engine
+at `vendor/opencode-cli-linux-<arch>`. Details and flags:
+[`docs/BUILDING-LINUX.md`](docs/BUILDING-LINUX.md).
+
 ## Tech stack
 
 | Layer | What it is |
@@ -245,8 +312,9 @@ Details and flags: [`docs/BUILDING.md`](docs/BUILDING.md).
 | Search | `freebuff.exe`, `rg.exe`, `tree-sitter.wasm` |
 | Offline helpers | Tor, WireProxy, curl-impersonate |
 | Previews | WebAssembly DOCX / PPTX / XLSX engines |
-| Launcher | Small .NET Win32 shim (`arcode.exe`) |
-| Packaging | Inno Setup 6 + Windows `tar.exe` |
+| Launcher | Small .NET Win32 shim (`arcode.exe`) / POSIX `sh` script (`launcher/linux/arcode`) |
+| Packaging | Inno Setup 6 + Windows `tar.exe` / `tar` + optional `dpkg-deb` and `appimagetool` |
+| Engine (Linux) | `opencode-cli` from `opencode-linux-<arch>` (npm), SHA-256 checked |
 
 More: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) and
 [`docs/SOURCE-MAP.md`](docs/SOURCE-MAP.md).
@@ -274,6 +342,17 @@ Upstream supports building it; this repo ships the prebuilt binary plus its hash
 engine feature calls remain.
 
 **Can I contribute?** Yes — [`CONTRIBUTING.md`](CONTRIBUTING.md). Keep verify green.
+
+**Does it run on Linux?** Yes — x64 and arm64, glibc distros, X11 or Wayland.
+Portable tarball, `.deb`, AppImage, and a rootless installer are built by
+`scripts/build-linux.sh` + `scripts/package-release-linux.sh`. See
+[`docs/INSTALL-LINUX.md`](docs/INSTALL-LINUX.md). The Windows-only pieces
+(`deps/`, `freebuff/`) are not in the Linux tree; the engine, PTY, previews,
+themes and CLI are.
+
+**Linux fails with `spawn .../opencode-cli ENOENT`?** The engine binary was not
+staged. Run `node scripts/fetch-engine.mjs --target <tree>/desktop-pkg/resources`,
+or rebuild with `scripts/build-linux.sh`. Fixed in issue #3.
 
 ## Contributing
 
