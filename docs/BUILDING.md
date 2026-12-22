@@ -2,6 +2,10 @@
 
 Everything is scripted for Windows PowerShell 5.1+.
 
+Linux has its own toolchain: see [BUILDING-LINUX.md](BUILDING-LINUX.md)
+(`scripts/build-linux.sh`, `scripts/verify-linux.sh`,
+`scripts/package-release-linux.sh`).
+
 ## Prerequisites
 
 | Tool | Version | Needed for |

@@ -1,0 +1,109 @@
+#!/bin/sh
+# Arcode Linux launcher.
+#
+# Mirrors what arcode.exe does on Windows: resolve the install root, sanity
+# check the Electron layout, pick a working sandbox mode, then hand off to the
+# Electron runtime with the app directory as its only positional argument.
+#
+# Overrides (all optional):
+#   ARCODE_NO_SANDBOX=1     force --no-sandbox
+#   ARCODE_DISABLE_GPU=1    force --disable-gpu
+#   ARCODE_OZONE_PLATFORM=wayland|x11|auto
+#   ARCODE_ELECTRON=/path   use a different Electron binary
+set -eu
+
+# --- resolve the real location of this script (follow symlinks) --------------
+self=$0
+while [ -L "$self" ]; do
+    link=$(readlink "$self")
+    case $link in
+        /*) self=$link ;;
+        *) self=$(dirname -- "$self")/$link ;;
+    esac
+done
+app_root=$(CDPATH= cd -- "$(dirname -- "$self")" && pwd)
+
+# Launcher may sit at <root>/arcode (portable) or <root>/bin/arcode (installed).
+if [ -f "$app_root/desktop-pkg/package.json" ]; then
+    :
+elif [ -f "$app_root/../desktop-pkg/package.json" ]; then
+    app_root=$(CDPATH= cd -- "$app_root/.." && pwd)
+fi
+
+electron=${ARCODE_ELECTRON:-$app_root/electron/electron}
+app_dir=$app_root/desktop-pkg
+
+if [ ! -f "$app_dir/package.json" ]; then
+    printf 'arcode: application directory not found at %s\n' "$app_dir" >&2
+    printf 'arcode: reinstall or point ARCODE_ELECTRON at a valid runtime\n' >&2
+    exit 78
+fi
+
+if [ ! -x "$electron" ]; then
+    printf 'arcode: Electron runtime missing or not executable: %s\n' "$electron" >&2
+    printf 'arcode: run scripts/build-linux.sh or reinstall the package\n' >&2
+    exit 78
+fi
+
+# --- sandbox selection -------------------------------------------------------
+# Chromium needs either a root-owned setuid chrome-sandbox or unprivileged user
+# namespaces. Portable installs cannot carry setuid bits through a tar archive,
+# so fall back to --no-sandbox only when namespaces are unavailable.
+flags=
+userns_ok=1
+if [ -r /proc/sys/kernel/unprivileged_userns_clone ]; then
+    [ "$(cat /proc/sys/kernel/unprivileged_userns_clone)" = "1" ] || userns_ok=0
+fi
+if [ -r /proc/sys/user/max_user_namespaces ]; then
+    [ "$(cat /proc/sys/user/max_user_namespaces)" -gt 0 ] 2>/dev/null || userns_ok=0
+fi
+
+sandbox_helper=$app_root/electron/chrome-sandbox
+sandbox_setuid=0
+if [ -u "$sandbox_helper" ] && [ -f "$sandbox_helper" ]; then
+    owner=$(stat -c %u "$sandbox_helper" 2>/dev/null || echo 1)
+    [ "$owner" = "0" ] && sandbox_setuid=1
+fi
+
+if [ "${ARCODE_NO_SANDBOX:-0}" = "1" ]; then
+    flags="$flags --no-sandbox"
+elif [ "$sandbox_setuid" -eq 0 ] && [ "$userns_ok" -eq 0 ]; then
+    printf 'arcode: user namespaces unavailable and chrome-sandbox is not setuid\n' >&2
+    printf 'arcode: starting with --no-sandbox (ARCODE_NO_SANDBOX=1 to silence)\n' >&2
+    flags="$flags --no-sandbox"
+fi
+
+# --- display backend ---------------------------------------------------------
+case ${ARCODE_OZONE_PLATFORM:-} in
+    wayland) flags="$flags --ozone-platform=wayland" ;;
+    x11)     flags="$flags --ozone-platform=x11" ;;
+    auto)    flags="$flags --ozone-platform-hint=auto" ;;
+    *)
+        if [ "${XDG_SESSION_TYPE:-}" = "wayland" ]; then
+            flags="$flags --ozone-platform-hint=auto"
+        fi
+        ;;
+esac
+
+# --- misc runtime tuning -----------------------------------------------------
+if [ "${ARCODE_DISABLE_GPU:-0}" = "1" ]; then
+    flags="$flags --disable-gpu"
+fi
+
+# Containers and Flatpak-style sandboxes often ship a 64 MB /dev/shm.
+if [ -d /dev/shm ]; then
+    shm_kb=$(df -k /dev/shm 2>/dev/null | awk 'NR==2 {print $2}' || echo 0)
+    case $shm_kb in
+        ''|*[!0-9]*) shm_kb=0 ;;
+    esac
+    if [ "$shm_kb" -gt 0 ] && [ "$shm_kb" -lt 262144 ]; then
+        flags="$flags --disable-dev-shm-usage"
+    fi
+fi
+
+# Electron writes crash dumps and caches here when XDG dirs are unset.
+: "${XDG_CACHE_HOME:=$HOME/.cache}"
+export XDG_CACHE_HOME
+
+# shellcheck disable=SC2086 # flags is a deliberately word-split list
+exec "$electron" "$app_dir" $flags "$@"

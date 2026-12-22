@@ -12,7 +12,7 @@ One download. One launch. Straight to the bench.
 
 [![License: MIT](https://img.shields.io/github/license/e2sy/arcode-opensource?color=blue)](LICENSE)
 [![Latest release](https://img.shields.io/github/v/release/e2sy/arcode-opensource?label=release&color=success)](https://github.com/e2sy/arcode-opensource/releases/latest)
-[![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078D6)](#system-requirements)
+[![Platform](https://img.shields.io/badge/platform-Windows%20x64%20%7C%20Linux%20x64-0078D6)](#system-requirements)
 [![Electron](https://img.shields.io/badge/Electron-44.9.1-47848F)](https://www.electronjs.org/)
 [![CI](https://img.shields.io/github/actions/workflow/status/e2sy/arcode-opensource/ci.yml?label=ci)](https://github.com/e2sy/arcode-opensource/actions/workflows/ci.yml)
 [![Downloads](https://img.shields.io/github/downloads/e2sy/arcode-opensource/total?color=brightgreen)](https://github.com/e2sy/arcode-opensource/releases)
@@ -54,6 +54,8 @@ Grab a build from **[Releases](https://github.com/e2sy/arcode-opensource/release
 | --- | --- | --- |
 | `arcode-opensource-setup.exe` | ~289 MB | You want a normal install into `%LOCALAPPDATA%\Programs\Arcode`, Start-menu entry, uninstaller |
 | `arcode-opensource-2027.2.21.21-v2-beta-win-x64.zip` | ~392 MB | You want portable — extract anywhere, run `arcode.exe` |
+| `arcode-opensource-2027.2.21.21-v2-beta-linux-x64.tar.gz` | ~180 MB | You are on Linux, extract anywhere and run `./arcode` |
+| `arcode-opensource-2027.2.21.21-v2-beta-linux-x64.deb` | ~180 MB | You want a system install to `/opt/arcode` |
 | `SHA256SUMS.txt` | < 1 KB | You want to check the bytes before you trust them |
 
 ```powershell
@@ -81,9 +83,25 @@ Expand-Archive .\arcode-opensource-2027.2.21.21-v2-beta-win-x64.zip -Destination
 
 Either way: workspace, no key field, no countdown.
 
+**Linux**
+
+```bash
+tar -xzf arcode-opensource-2027.2.21.21-v2-beta-linux-x64.tar.gz -C ~/.local/lib/arcode
+~/.local/lib/arcode/arcode
+```
+
+Or install it with menu entry and icons, no root needed:
+
+```bash
+bash installer/linux/install.sh --from ~/.local/lib/arcode
+```
+
+Full details: [docs/INSTALL-LINUX.md](docs/INSTALL-LINUX.md).
+
 ## System requirements
 
 - Windows 10 or 11, x64
+- Linux x64 or arm64, glibc distro (X11 or Wayland)
 - ~1.2 GB free after install
 - 8 GB RAM recommended
 - No Node.js to run; Node 22+ only to build

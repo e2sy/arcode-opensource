@@ -12,7 +12,11 @@
     "inventory": "node scripts/inventory.mjs",
     "verify": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify.ps1",
     "build": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build.ps1",
-    "release:archive": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package-release.ps1"
+    "release:archive": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package-release.ps1",
+    "build:linux": "bash scripts/build-linux.sh",
+    "verify:linux": "bash scripts/verify-linux.sh",
+    "release:linux:archive": "bash scripts/package-release-linux.sh",
+    "install:linux": "bash installer/linux/install.sh"
   },
   "engines": {
     "node": ">=22"

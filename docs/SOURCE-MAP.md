@@ -40,12 +40,18 @@ Where to find things. Paths are relative to the repository root.
 | `verify.ps1` | Runtime + source verification (gate, secrets, payload, hashes) |
 | `build.ps1` | Stage `src/desktop` → `app/desktop-pkg`, patch, verify, installer, archive |
 | `package-release.ps1` | Portable zip + `SHA256SUMS.txt` |
+| `build-linux.sh` | Stage, unpack Electron, install deps, patch, verify (Linux) |
+| `verify-linux.sh` | Linux tree verification: gate, secrets, exec bits, desktop entry |
+| `package-release-linux.sh` | Linux `.tar.gz` / `.deb` / `.AppImage` + merged checksums |
 
 ## `installer/`
 
 | Path | Purpose |
 | --- | --- |
 | `arcode-opensource.iss` | Inno Setup 6 script: per-user install, no admin, uninstaller |
+| `linux/install.sh` | Rootless Linux installer: prefix copy, launcher link, icons, desktop entry |
+| `linux/ai.arcode.desktop` | Freedesktop menu entry (`Exec=arcode`, `Icon=ai.arcode.desktop`) |
+| `linux/ai.arcode.desktop.metainfo.xml` | AppStream component for software centres |
 
 ## `docs/`
 
@@ -53,6 +59,8 @@ Where to find things. Paths are relative to the repository root.
 | --- | --- |
 | `ARCHITECTURE.md` | Process chain, runtime layout, data/state |
 | `BUILDING.md` | Prerequisites, build commands, troubleshooting |
+| `BUILDING-LINUX.md` | Linux prerequisites, build flags, native modules, troubleshooting |
+| `INSTALL-LINUX.md` | Linux install paths, state locations, uninstall |
 | `PATCHING.md` | Anchors and replacements, post-conditions |
 | `RELEASING.md` | GitHub push and release steps, checklist |
 | `SECURITY-MODEL.md` | Trust boundaries, what ships, what does not |
@@ -76,6 +84,12 @@ Where to find things. Paths are relative to the repository root.
 
 Built artifacts and checksums. Binaries are git-ignored and attached to GitHub
 Releases; `SHA256SUMS.txt` is tracked.
+
+## `launcher/`
+
+| Path | Purpose |
+| --- | --- |
+| `linux/arcode` | POSIX `sh` launcher: symlink resolution, sandbox selection, Wayland detection |
 
 ## Must not exist anywhere in the tree
 

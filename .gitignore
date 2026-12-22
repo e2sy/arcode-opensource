@@ -6,6 +6,14 @@ app/
 # Built artifacts attached to GitHub Releases (checksums stay tracked)
 release/*.zip
 release/*.exe
+release/*.tar.gz
+release/*.deb
+release/*.AppImage
+
+# Linux staging tree and cached runtimes
+build/
+vendor/electron/
+vendor/appimagetool*
 
 # Dependencies and caches
 node_modules/
