@@ -138,7 +138,14 @@ if (Test-Path -LiteralPath $rendererDir) {
 }
 if ($rendererCalls.Contains('/_arcodeapp/')) { Pass 'renderer calls /_arcodeapp/*' }
 else { Fail 'renderer does not call /_arcodeapp/*' }
-if ($rendererCalls -match '(?i)/_olliecode/') { Fail 'renderer still calls /_olliecode/* (stale fork prefix)' }
+$prefixFallback = @('p.push(`/_olliecode/`+t.slice(12))', 'p.push(`/_arcodeapp/`+t.slice(12))')
+$missingFallback = @($prefixFallback | Where-Object { -not $rendererCalls.Contains($_) })
+if ($missingFallback.Count -eq 0) { Pass 'renderer retries alternate egress prefix on 404' }
+else { Fail 'renderer missing alternate-prefix 404 fallback' }
+$exemptOllie = @('p.push(`/_olliecode/`+t.slice(12))', 'startsWith(`/_olliecode/`)')
+$withoutFallback = $rendererCalls
+foreach ($anchor in $exemptOllie) { $withoutFallback = $withoutFallback.Replace($anchor, '') }
+if ($withoutFallback -match '(?i)/_olliecode/') { Fail 'renderer still calls /_olliecode/* (stale fork prefix)' }
 $rotationGuards = @(
     'r?.result&&(c=r.result.id', 't?.capabilities?.torBundled',
     'description:n.result?.toIp?', 'n.capabilities?.warpInstalled?q(null)',

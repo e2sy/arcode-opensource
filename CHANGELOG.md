@@ -25,6 +25,13 @@ application's own version scheme (see `app/VERSION`).
   scripts.
 - Commit authorship aligned to the repository owner's GitHub account.
 
+### Fixed
+
+- Shield dialog showed `HTTP 404` when the running engine used the legacy
+  `/_olliecode/*` route prefix. The renderer fetch helper now normalises the
+  base URL to its origin and retries the alternate prefix on an empty 404;
+  verifiers check the fallback and still reject stale ollie-prefix calls.
+
 ## [2027.2.21.21-v2-beta] — 2026-12-21
 
 Open-source release.

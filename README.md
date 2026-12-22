@@ -1,10 +1,14 @@
 <div align="center">
 
-# Arcode
+<img src="docs/assets/makima.jpg" alt="Arcode's house tater" width="260" />
 
-**A desktop coding workspace for Windows — now fully open source.**
+# ARCODE
 
-No license key. No activation server. No trial timer. Download, run, read the code.
+### The workspace that got out of the locked drawer.
+
+**No license. No activation. No trial timer. No phone-home.**
+
+One download. One launch. Straight to the bench.
 
 [![License: MIT](https://img.shields.io/github/license/e2sy/arcode-opensource?color=blue)](LICENSE)
 [![Latest release](https://img.shields.io/github/v/release/e2sy/arcode-opensource?label=release&color=success)](https://github.com/e2sy/arcode-opensource/releases/latest)
@@ -13,7 +17,9 @@ No license key. No activation server. No trial timer. Download, run, read the co
 [![CI](https://img.shields.io/github/actions/workflow/status/e2sy/arcode-opensource/ci.yml?label=ci)](https://github.com/e2sy/arcode-opensource/actions/workflows/ci.yml)
 [![Downloads](https://img.shields.io/github/downloads/e2sy/arcode-opensource/total?color=brightgreen)](https://github.com/e2sy/arcode-opensource/releases)
 
-[Download](#download) · [Quick start](#quick-start) · [What changed](#what-changed) · [Build from source](#build-from-source) · [FAQ](docs/FAQ.md)
+**[Download](#download)** · **[Quick start](#quick-start)** · **[The glow-up](#the-glow-up)** · **[Build it](#build-from-source)** · **[FAQ](docs/FAQ.md)**
+
+<sub>*She watches the gate. She does not let it back in.*</sub>
 
 </div>
 
@@ -21,47 +27,42 @@ No license key. No activation server. No trial timer. Download, run, read the co
 
 ## What is this?
 
-Arcode is a Windows desktop application for working with code and AI-assisted
-sessions. It is an Electron shell around the open-source
-[OpenCode](https://github.com/sst/opencode) engine, packaged with a terminal
-(PTY) stack, document previews, offline helpers, and a bundled CLI so it runs on
-a clean machine without extra setup.
+Arcode is a Windows desktop workspace for code and AI sessions. It is an
+Electron shell wrapped around the open-source
+[OpenCode](https://github.com/sst/opencode) engine — bundled with a PTY,
+document previews, offline helpers, and its own CLI, so it runs cold on a clean
+machine.
 
-Earlier builds of Arcode were distributed privately: machine-locked behind an
-activation dialog, a hardware-bound token, and a 24-hour trial. **This
-repository is the open-source release.** The gate is gone from the shipped
-bundle, the source is readable, and the build is reproducible with the scripts
-in this repo.
+Earlier builds were private: hardware-locked, activation-gated, 24-hour trial.
+**This repo is the unshackled release.** Gate gone, source readable, build
+reproducible.
 
-| | Licensed build (before) | This release (now) |
+| | Back then | Right now |
 | --- | --- | --- |
-| Activation | Key or 24-hour trial, HWID-bound | None — the app opens straight to the workspace |
-| Licensing service | Required at startup, with heartbeat | Never contacted |
-| Source | Public build obfuscated | Readable bundle in `src/desktop` |
-| Keys in tree | Ed25519 keypair + license DB on the build box | None |
-| Installer | Gated installer | Standard per-user installer, no admin |
+| Activation | Key or 24h trial, HWID-bound | None — the window opens |
+| Licensing service | Required at startup + heartbeat | Never contacted |
+| Source | Obfuscated public bundle | Readable in `src/desktop` |
+| Keys in tree | Ed25519 pair + license DB | None |
+| Installer | Gated | Plain per-user installer, no admin |
+| Shield / egress | 404 on a wrong-prefix engine | Self-healing prefix fallback |
 
 ## Download
 
-Get the latest build from
-**[Releases →](https://github.com/e2sy/arcode-opensource/releases/latest)**
+Grab a build from **[Releases](https://github.com/e2sy/arcode-opensource/releases/latest)**.
 
-| Artifact | Size | Use it if |
+| Artifact | Size | Reach for it when |
 | --- | --- | --- |
-| `arcode-opensource-setup.exe` | ~289 MB | You want a normal install into `%LOCALAPPDATA%\Programs\Arcode`, with Start-menu entry and uninstaller |
-| `arcode-opensource-2027.2.21.21-v2-beta-win-x64.zip` | ~392 MB | You want a portable copy — extract anywhere and run `arcode.exe` |
-| `SHA256SUMS.txt` | < 1 KB | You want to verify the download |
-
-Verify a download:
+| `arcode-opensource-setup.exe` | ~289 MB | You want a normal install into `%LOCALAPPDATA%\Programs\Arcode`, Start-menu entry, uninstaller |
+| `arcode-opensource-2027.2.21.21-v2-beta-win-x64.zip` | ~392 MB | You want portable — extract anywhere, run `arcode.exe` |
+| `SHA256SUMS.txt` | < 1 KB | You want to check the bytes before you trust them |
 
 ```powershell
 Get-FileHash .\arcode-opensource-setup.exe -Algorithm SHA256
-# compare against SHA256SUMS.txt
+# compare with SHA256SUMS.txt
 ```
 
-> Windows SmartScreen may warn because the binaries are unsigned. That is
-> expected for an independent open-source build; the checksums let you confirm
-> the file is the one published here.
+> SmartScreen may bark — the binaries are unsigned. That is normal for an
+> independent build. The checksums are the truth.
 
 ## Quick start
 
@@ -78,74 +79,76 @@ Expand-Archive .\arcode-opensource-2027.2.21.21-v2-beta-win-x64.zip -Destination
 .\arcode-opensource-setup.exe
 ```
 
-Either way you land in the workspace. There is no activation window, no key
-field, and no expiry.
+Either way: workspace, no key field, no countdown.
 
 ## System requirements
 
 - Windows 10 or 11, x64
-- ~1.2 GB free disk after install
-- 8 GB RAM recommended (Electron + engine + language tooling)
-- No Node.js required to run; Node.js 22+ is required only to build
+- ~1.2 GB free after install
+- 8 GB RAM recommended
+- No Node.js to run; Node 22+ only to build
 
-## What changed
+## The glow-up
 
-The licensed build placed its gate in the Electron main bundle. This release
-neutralises it at the entry points and removes the build-time licensing
-machinery. The exact anchors and replacements are documented in
+The old gate lived in the Electron main bundle. We cut it at the entry points
+and folded the version-locked branches into constants. Exact anchors in
 [`docs/PATCHING.md`](docs/PATCHING.md).
 
 ```js
 // Before — ran on app.whenReady(), blocked the window until licensed
 async function Wt(e={}){if(v.getVersion().startsWith(`2027.`)||!Fe())return;
-  /* license status -> activation dialog -> heartbeat -> quit on cancel */
+  /* status -> activation dialog -> heartbeat -> quit on cancel */
   ...
 }
 
-// After — returns immediately, body unreachable
+// After — returns immediately. Body unreachable.
 async function Wt(e={}){return;/* arcode-open-source: no license gate */
 ```
 
-Also removed or folded:
+Also dropped or folded:
 
-- License IPC handler registration (`license-status`, `license-activate`,
-  `license-trial`, `license-manage-open`, `license-full-key`, …) is skipped.
-- The three remaining `2027.x`-version behaviour branches become
-  unconditional — the app no longer depends on its version string.
-- No obfuscated bundle, no embedded public key, no cache salt, no license
-  server code, no license database, no test TLS material.
+- License IPC registration (`license-status`, `license-activate`, `license-trial`, …) — skipped.
+- The three `2027.x` behaviour branches — unconditional. The app no longer
+  reads its own version string to decide what it is.
+- No obfuscation, no embedded key, no cache salt, no license server, no DB, no
+  test TLS material.
 
-The dormant licensing class remains in the bundle as unreachable dead code;
-`scripts/verify.ps1` asserts no code path reaches it.
+The dormant license class is still in the bundle as dead code. Nothing reaches
+it; `scripts/verify.ps1` proves that.
+
+### The 404 that got served
+
+The Shield dialog used to die on `HTTP 404` when the running engine answered to
+the legacy `/_olliecode/*` prefix instead of `/_arcodeapp/*`. The engine was
+fine; the renderer had no plan B.
+
+Now the fetch helper normalises the base URL to its origin and retries the
+alternate prefix on an empty 404. One failed hop, one clean retry, no dialog
+full of red.
 
 ## Verify it yourself
 
 ```powershell
-# verify the runtime and source trees
+# runtime + source tree
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\verify.ps1
 
-# repo health: links, required files, secrets, sizes, gate state
+# repo health: links, files, secrets, sizes, gate state, egress fallback
 node scripts\check-repo.mjs
 
-# patch tool self-check: exit 0 when the bundle is already gate-free
+# patcher self-check — 0 when already gate-free
 node scripts\apply-opensource-patch.mjs src\desktop --check
 ```
 
 ```
 == Bundle gate state
   [ok]   app bundle: startup gate returns immediately
-  [ok]   app bundle: open-source marker present
-  [ok]   app bundle: no version-locked 2027.x checks
-  [ok]   app bundle: gate body unreachable
-  [ok]   app bundle: Wt() body remains scoped
-  [ok]   app bundle: node --check passed
+  [ok]   src bundle: open-source marker present
 == No secrets or license-server material
   [ok]   no private keys, issued licenses, or license caches in tree
-== Runtime payload
-  [ok]   present: app\desktop-pkg\resources\opencode-cli.exe
-  ...
-== CLI integrity hash
-  [ok]   opencode-cli.exe sha256 matches .hash
+== Egress route parity
+  [ok]   renderer calls /_arcodeapp/*
+  [ok]   renderer retries alternate egress prefix on 404
+  [ok]   engine serves all 13 /_arcodeapp/* routes
 == Source tree parity
   [ok]   app and src main bundles are identical
 OPEN-SOURCE VERIFY: PASS
@@ -156,30 +159,29 @@ OPEN-SOURCE VERIFY: PASS
 ```
 arcode-opensource/
 ├─ src/desktop/          Readable application source
-│  ├─ package.json       Electron entry point declaration
-│  ├─ out/main/          Main-process bundle (window, IPC, PTY, themes, updater)
+│  ├─ package.json       Electron entry declaration
+│  ├─ out/main/          Main bundle (window, IPC, PTY, themes, updater)
 │  ├─ out/preload/       contextBridge preload
 │  ├─ out/renderer/      SPA: HTML, JS chunks, CSS, fonts, wasm previews
-│  └─ resources/         CLI engine binary + integrity hash + icons
-├─ app/                  Staged portable runtime (git-ignored, see below)
+│  └─ resources/         CLI engine + integrity hash + icons
+├─ docs/assets/          Artwork used by this README
+├─ app/                  Staged portable runtime (git-ignored)
 ├─ scripts/
-│  ├─ apply-opensource-patch.mjs   Deterministic gate removal (--check, --dry-run, --json)
-│  ├─ check-repo.mjs               Repo health checks (links, secrets, sizes, gate state)
-│  ├─ inventory.mjs                Source inventory (counts, sizes, largest files)
-│  ├─ verify.ps1                   Gate/secret/payload verification
-│  ├─ build.ps1                    Stage → patch → verify → installer → archive
+│  ├─ apply-opensource-patch.mjs   Deterministic gate removal
+│  ├─ check-repo.mjs               Repo health + egress parity/fallback
+│  ├─ inventory.mjs                Source inventory
+│  ├─ verify.ps1                   Gate/secret/payload/route verification
+│  ├─ build.ps1                    stage → patch → verify → installer → zip
 │  └─ package-release.ps1          Portable zip + SHA256SUMS.txt
-├─ installer/            Inno Setup script
-├─ docs/                 Architecture, building, patching, security model, source map, FAQ, troubleshooting, releasing
+├─ installer/            Inno Setup definition
+├─ docs/                 Architecture, building, patching, security, FAQ, troubleshooting
 ├─ release/              Built installer, zip, checksums (binaries git-ignored)
-├─ .github/              CI workflow, issue/PR templates
-├─ CONTRIBUTORS.md       Maintainer and contributor list
-└─ CITATION.cff          Citation metadata
+└─ .github/              CI workflow, issue/PR templates
 ```
 
-### Why `app/` and the release binaries are not in git
+### Why the big binaries are not in git
 
-Three shipped binaries exceed GitHub's 100 MB per-file limit:
+Three files bust GitHub's 100 MB ceiling:
 
 | File | Size |
 | --- | --- |
@@ -187,104 +189,94 @@ Three shipped binaries exceed GitHub's 100 MB per-file limit:
 | `app/desktop-pkg/resources/opencode-cli.exe` | ~258 MB |
 | `app/freebuff/freebuff.exe` | ~127 MB |
 
-They are distributed through GitHub Releases instead. The git repository tracks
-every readable source file, script, installer definition, and doc — about
-3,600 files, ~94 MB.
+They ship through Releases. Git tracks the readable parts — ~3,600 files,
+~94 MB of actual source.
 
 ## Build from source
 
-Requirements: Windows 10/11 x64, Node.js 22+, PowerShell 5.1+, and optionally
+Windows 10/11 x64, Node.js 22+, PowerShell 5.1+, optionally
 [Inno Setup 6](https://jrsoftware.org/isinfo.php) for the installer.
 
 ```powershell
 git clone https://github.com/e2sy/arcode-opensource.git
 cd arcode-opensource
 
-# 1. Reconstruct the runtime from the release archive (app/ is not in git)
-#    Download the portable zip from Releases and extract it into app/.
+# 1. app/ is not in git — extract the portable zip from Releases into app/
 
-# 2. Apply the gate-removal patch (idempotent) and verify
+# 2. Patch + verify
 node scripts\apply-opensource-patch.mjs app
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\verify.ps1
 
-# 3. Full build: stage src -> app, patch, verify, installer, portable zip
+# 3. Full build
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build.ps1
 
-# 4. Or just the portable archive + checksums
+# 4. Or just the archive + checksums
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package-release.ps1
 ```
 
-Full details, flags, and troubleshooting: [`docs/BUILDING.md`](docs/BUILDING.md).
+Details and flags: [`docs/BUILDING.md`](docs/BUILDING.md).
 
 ## Tech stack
 
 | Layer | What it is |
 | --- | --- |
-| Shell | Electron 44.9.1 (Chromium), ESM main process, `contextBridge` preload |
-| UI | Single-page renderer bundle, custom theme system, bundled fonts |
-| Engine | `opencode-cli.exe` (OpenCode, MIT) with integrity hash check |
+| Shell | Electron 44.9.1 (Chromium), ESM main, `contextBridge` preload |
+| UI | SPA bundle, custom themes, bundled fonts |
+| Engine | `opencode-cli.exe` (OpenCode, MIT) with SHA-256 check |
 | Terminal | `@lydell/node-pty` PTY service |
-| Search/parse | `freebuff.exe`, `rg.exe`, `tree-sitter.wasm` |
-| Offline helpers | Tor (`deps/tor`), WireProxy, curl-impersonate |
-| Previews | WebAssembly document engines for DOCX/PPTX/XLSX |
+| Search | `freebuff.exe`, `rg.exe`, `tree-sitter.wasm` |
+| Offline helpers | Tor, WireProxy, curl-impersonate |
+| Previews | WebAssembly DOCX / PPTX / XLSX engines |
 | Launcher | Small .NET Win32 shim (`arcode.exe`) |
 | Packaging | Inno Setup 6 + Windows `tar.exe` |
 
-Deeper detail: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), and the full
-file map in [`docs/SOURCE-MAP.md`](docs/SOURCE-MAP.md).
+More: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) and
+[`docs/SOURCE-MAP.md`](docs/SOURCE-MAP.md).
 
 ## FAQ
 
-More questions in [`docs/FAQ.md`](docs/FAQ.md). Troubleshooting in
+Full set in [`docs/FAQ.md`](docs/FAQ.md). Troubleshooting in
 [`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md). Security model in
 [`docs/SECURITY-MODEL.md`](docs/SECURITY-MODEL.md).
 
-**Do I need a license key?**
-No. There is no key, no activation, no trial, and no phone-home.
+**Do I need a key?** No. No key, no activation, no trial, no phone-home.
 
-**Will it stop working after some time?**
-No. The trial/expiry code path is unreachable.
+**Will it expire?** No. The expiry path is unreachable.
 
-**Is this the same app as the paid build?**
-Same application, same features, with the gate removed and the source included.
+**Same app as the paid one?** Same app, gate removed, source included.
 
-**Why is the main bundle minified?**
-It is the shipped Rolldown output, kept byte-identical to the released build so
-the patch stays verifiable. It is readable and diffable; it is not obfuscated.
+**Why is the main bundle minified?** It is the shipped Rolldown output, kept
+byte-identical to the release so the patch stays verifiable. Readable, diffable,
+not obfuscated.
 
-**Can I rebuild the engine binary myself?**
-`opencode-cli.exe` is the upstream OpenCode CLI (MIT). Building it from upstream
-source is supported by that project; this repo ships the prebuilt engine plus
-its SHA-256 for verification.
+**Can I build the engine?** `opencode-cli.exe` is upstream OpenCode (MIT).
+Upstream supports building it; this repo ships the prebuilt binary plus its hash.
 
-**Does the app phone home?**
-The licensing service is gone. The app still has its normal update check and any
-network calls the engine makes for the features you use.
+**Does it phone home?** The licensing service is gone. Normal update checks and
+engine feature calls remain.
 
-**Can I contribute?**
-Yes — see [`CONTRIBUTING.md`](CONTRIBUTING.md). Keep `scripts/verify.ps1` green.
+**Can I contribute?** Yes — [`CONTRIBUTING.md`](CONTRIBUTING.md). Keep verify green.
 
 ## Contributing
 
-- Bug reports and feature ideas: open an issue using the templates in `.github/ISSUE_TEMPLATE/`.
-- Pull requests: one topic each; the PR template asks for the verification output.
-- Security issues: private advisory, see [`SECURITY.md`](SECURITY.md).
-- Maintainer and contributor list: [`CONTRIBUTORS.md`](CONTRIBUTORS.md).
+- Bugs and ideas: issues, using the templates in `.github/ISSUE_TEMPLATE/`.
+- PRs: one topic each; the template asks for verification output.
+- Security: private advisory, see [`SECURITY.md`](SECURITY.md).
+- People: [`CONTRIBUTORS.md`](CONTRIBUTORS.md).
 
-Please read the [Code of Conduct](CODE_OF_CONDUCT.md) and
+Read the [Code of Conduct](CODE_OF_CONDUCT.md) and
 [`CONTRIBUTING.md`](CONTRIBUTING.md) first.
 
 ## License
 
-Released under the [MIT License](LICENSE). Bundled third-party components keep
-their own licenses — see [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) and
-the in-app notices.
+[MIT](LICENSE). Bundled third-party components keep their own licenses — see
+[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) and the in-app notices.
 
-Arcode is an independent distribution built on the open-source OpenCode project.
-It is not affiliated with or endorsed by the upstream maintainers.
+Arcode is an independent distribution built on the open-source OpenCode
+project. Not affiliated with or endorsed by upstream.
 
 ---
 
 <div align="center">
-<sub>Built with Electron. Shipped without a gate.</sub>
+<sub>Built with Electron. Shipped without a gate. Watched over by Makima.</sub>
 </div>

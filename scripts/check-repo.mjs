@@ -144,12 +144,23 @@ if (fs.existsSync(rendererAssets)) {
     .filter((n) => n.endsWith('.js'))
     .map((n) => fs.readFileSync(path.join(rendererAssets, n), 'utf8'))
     .join('\n')
-  const usesArcode = calls.includes('/_arcodeapp/')
-  const usesOllie = /\/_olliecode\//i.test(calls)
+  // A wrong-prefix engine answers /_arcodeapp/* with an empty 404. The fetch
+  // helper must retry the legacy prefix instead of surfacing HTTP 404.
+  const fallbackAnchors = ['p.push(`/_olliecode/`+t.slice(12))', 'p.push(`/_arcodeapp/`+t.slice(12))']
+  const hasFallback = fallbackAnchors.every((a) => calls.includes(a))
+
+  // Exempt the fallback construction; any other ollie-prefix call is stale.
+  const exemptOllie = ['p.push(`/_olliecode/`+t.slice(12))', 'startsWith(`/_olliecode/`)']
+  const withoutFallback = exemptOllie.reduce((s, a) => s.split(a).join(''), calls)
+  const usesArcode = withoutFallback.includes('/_arcodeapp/')
+  const usesOllie = /\/_olliecode\//i.test(withoutFallback)
   check('egress-route-parity', usesArcode && !usesOllie,
     usesArcode && !usesOllie
       ? 'renderer calls /_arcodeapp/* only'
       : usesOllie ? 'renderer still calls /_olliecode/*' : 'renderer has no /_arcodeapp/* calls')
+
+  check('egress-prefix-fallback', hasFallback,
+    hasFallback ? 'renderer retries alternate egress prefix on 404' : 'renderer missing alternate-prefix 404 fallback')
 
   // Rotation responses can omit `result` or `capabilities` (failed wakes,
   // offline engines). These guards keep that from throwing a TypeError.
