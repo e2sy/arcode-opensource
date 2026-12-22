@@ -49,6 +49,16 @@ readable, build reproducible.
 
 ---
 
+## Screenshot
+
+<img src="docs/assets/app-screenshot.jpg" alt="Arcode desktop workspace: session chat with code blocks and terminal output on the left, session statistics panel on the right, and the status HUD along the bottom" width="900" />
+
+*The real Arcode window — 1920×1080, captured from the running app: session
+chat, session statistics, `Qoder` / `Freebuff` status, `Shield On`, and the
+appearance theme selector.*
+
+---
+
 ## Feature tour
 
 | | Feature | What you get |
@@ -315,11 +325,6 @@ arcode/
 ## On the bench
 
 Nothing here is shipped yet — this is the roadmap, not a changelog entry.
-
-<img src="docs/assets/roadmap-mockup.jpg" alt="Arcode UI refresh concept: mica titlebar, command palette, Theme Studio, aurora backdrop, telemetry HUD" width="900" />
-
-*Concept render of the planned UI refresh: mica titlebar, `Ctrl+K` command
-palette, Theme Studio, aurora backdrop and a bottom telemetry HUD.*
 
 - **UI refresh** — mica/acrylic titlebar (Windows 11), `Ctrl+K` command palette over sessions/projects/models/themes, live Theme Studio with import/export, aurora backdrop layer, bottom HUD (quota ring, tok/s, cost tokens).
 - **Session Replay** — scrub through a session's steps, diffs and file state like a timeline.
