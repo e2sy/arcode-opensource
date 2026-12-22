@@ -43,6 +43,7 @@ Where to find things. Paths are relative to the repository root.
 | `build-linux.sh` | Stage, unpack Electron, install deps, patch, verify (Linux) |
 | `verify-linux.sh` | Linux tree verification: gate, secrets, exec bits, desktop entry |
 | `package-release-linux.sh` | Linux `.tar.gz` / `.deb` / `.AppImage` + merged checksums |
+| `fetch-engine.mjs` | Resolves the Linux engine binary into `desktop-pkg/resources` (vendor, npm, GitHub) |
 
 ## `installer/`
 

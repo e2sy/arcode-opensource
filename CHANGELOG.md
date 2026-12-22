@@ -45,6 +45,23 @@ application's own version scheme (see `app/VERSION`).
 
 ### Fixed
 
+### Fixed
+
+- **Linux: `spawn .../resources/opencode-cli ENOENT`** (issue #3). The Linux
+  build staged no engine binary, so every session aborted with `Failed to start
+  server`.
+  - `scripts/fetch-engine.mjs` resolves the engine from `vendor/`, the npm
+    package `opencode-linux-<arch>` (integrity checked), or the `sst/opencode`
+    release asset, and writes `opencode-cli`, `.version` and `.hash`.
+  - `scripts/build-linux.sh` now fails the build when the engine cannot be
+    resolved instead of producing a tree that crashes on first session; adds
+    `--skip-engine`, `--engine-from`, `--engine-version`, `--engine-source`.
+  - `launcher/linux/arcode` seeds the engine from an `opencode` on `PATH` and
+    prints the exact fix command when it is still missing.
+  - `installer/linux/install.sh` resolves the engine into the installed tree.
+  - `scripts/verify-linux.sh` treats a missing engine, a non-executable engine
+    or a missing `opencode-cli.version` as a failure.
+  - CI asserts the tarball contains `desktop-pkg/resources/opencode-cli`.
 - Shield dialog showed `HTTP 404` when the running engine used the legacy
   `/_olliecode/*` route prefix. The renderer fetch helper now normalises the
   base URL to its origin and retries the alternate prefix on an empty 404;

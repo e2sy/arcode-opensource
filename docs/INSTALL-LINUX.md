@@ -88,6 +88,17 @@ Or, for a package install: `sudo apt remove arcode`.
 - The bundled offline helpers (`deps/tor`, `deps/wireproxy`,
   `deps/impersonate`, `freebuff/`) are Windows binaries and are not shipped in
   the Linux tree.
-- The engine binary (`resources/opencode-cli`) must be a Linux build; the shell
-  boots without it but sessions cannot start.
 - Auto-update is not wired for Linux; replace the tree to upgrade.
+
+## Engine binary
+
+The engine (`resources/opencode-cli`) is resolved at build and install time
+from npm (`opencode-linux-<arch>`), a GitHub release, or `vendor/`. If it is
+missing after an upgrade the window still opens but sessions fail with
+`spawn ... ENOENT`. Fix it in place:
+
+```bash
+node scripts/fetch-engine.mjs --target ~/.local/lib/arcode/desktop-pkg/resources
+```
+
+The launcher also seeds it from an `opencode` CLI on `PATH`.

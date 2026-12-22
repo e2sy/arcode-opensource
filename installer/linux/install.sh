@@ -111,6 +111,28 @@ fi
 run cp -a -- "$source_dir/." "$app_target/"
 run chmod 755 -- "$app_target/electron/electron" "$app_target/arcode"
 
+# --- engine binary -----------------------------------------------------------
+# The shell needs <app>/resources/opencode-cli or every session dies with
+# ENOENT. Resolve it at install time so the first launch works.
+if [ -x "$app_target/desktop-pkg/resources/opencode-cli" ]; then
+    printf '  engine: present\n'
+elif [ "$dry_run" -eq 1 ]; then
+    printf '  would resolve the engine binary into %s\n' "$app_target/desktop-pkg/resources"
+elif command -v node >/dev/null 2>&1; then
+    if ! node "$repo/scripts/fetch-engine.mjs" --target "$app_target/desktop-pkg/resources"; then
+        printf 'install.sh: engine not resolved. The window opens; sessions cannot start.\n' >&2
+        printf 'install.sh: retry with network access, or place a Linux CLI build in vendor/\n' >&2
+    fi
+else
+    path_engine=$(command -v opencode 2>/dev/null || true)
+    if [ -n "$path_engine" ] && [ -x "$path_engine" ]; then
+        install -m 755 -- "$path_engine" "$app_target/desktop-pkg/resources/opencode-cli"
+        printf '  engine: copied from %s\n' "$path_engine"
+    else
+        printf 'install.sh: node and an opencode CLI on PATH are both absent; engine not staged\n' >&2
+    fi
+fi
+
 # --- launcher ----------------------------------------------------------------
 run ln -sfn -- "../lib/arcode/arcode" "$bin_target"
 

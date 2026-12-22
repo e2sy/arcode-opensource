@@ -34,7 +34,7 @@ const REQUIRED = [
   'scripts/apply-opensource-patch.mjs', 'scripts/check-repo.mjs',
   'scripts/build.ps1', 'scripts/verify.ps1', 'scripts/package-release.ps1',
   'scripts/build-linux.sh', 'scripts/verify-linux.sh',
-  'scripts/package-release-linux.sh',
+  'scripts/package-release-linux.sh', 'scripts/fetch-engine.mjs',
   'launcher/linux/arcode',
   'installer/arcode-opensource.iss',
   'installer/linux/ai.arcode.desktop', 'installer/linux/ai.arcode.desktop.metainfo.xml',

@@ -39,6 +39,10 @@ skip_electron=0
 skip_deps=0
 skip_patch=0
 skip_verify=0
+skip_engine=0
+engine_version=
+engine_from=
+engine_source=
 
 while [ $# -gt 0 ]; do
     case $1 in
@@ -49,6 +53,10 @@ while [ $# -gt 0 ]; do
         --skip-deps) skip_deps=1; shift ;;
         --skip-patch) skip_patch=1; shift ;;
         --skip-verify) skip_verify=1; shift ;;
+        --skip-engine) skip_engine=1; shift ;;
+        --engine-version) engine_version=${2:?--engine-version needs a value}; shift 2 ;;
+        --engine-from) engine_from=${2:?--engine-from needs a path}; shift 2 ;;
+        --engine-source) engine_source=${2:?--engine-source needs a value}; shift 2 ;;
         -h|--help) sed -n '2,22p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) printf 'build-linux: unknown argument: %s\n' "$1" >&2; exit 2 ;;
     esac
@@ -153,24 +161,24 @@ fi
 
 # --- 4. engine binary + launcher --------------------------------------------
 step 4/6 'Engine binary and launcher'
-engine_src=
-for candidate in \
-    "$repo/vendor/opencode-cli-linux-$arch" \
-    "$repo/vendor/opencode-cli" \
-    "$repo/app/desktop-pkg/resources/opencode-cli"; do
-    if [ -f "$candidate" ]; then engine_src=$candidate; break; fi
-done
-
-if [ -n "$engine_src" ]; then
-    install -m 755 -- "$engine_src" "$out/desktop-pkg/resources/opencode-cli"
-    if command -v sha256sum >/dev/null 2>&1; then
-        sha256sum "$out/desktop-pkg/resources/opencode-cli" | awk '{print $1}' \
-            > "$out/desktop-pkg/resources/opencode-cli.hash"
-    fi
-    printf '  engine: %s\n' "$engine_src"
+if [ "$skip_engine" -eq 1 ]; then
+    printf '  skipped (--skip-engine)\n'
 else
-    printf '  engine: not staged (drop a Linux CLI build in vendor/opencode-cli)\n'
-    printf '  the shell starts, sessions need the engine\n'
+    # The shell spawns desktop-pkg/resources/opencode-cli and dies with ENOENT
+    # when it is absent, so resolving it is part of a correct build, not an
+    # optional extra.
+    engine_args=(--target "$out/desktop-pkg/resources" --arch "$arch")
+    [ -n "$engine_version" ] && engine_args+=(--version "$engine_version")
+    [ -n "$engine_from" ] && engine_args+=(--from "$engine_from")
+    [ -n "$engine_source" ] && engine_args+=(--source "$engine_source")
+    if ! node scripts/fetch-engine.mjs "${engine_args[@]}"; then
+        die 'engine binary not resolved; the app would crash with ENOENT.
+  fix one of:
+    - run with network access so the npm source works
+    - place a Linux build at vendor/opencode-cli-linux-'"$arch"'
+    - pass --engine-from /path/to/opencode
+    - pass --skip-engine to build without it (the app will not start sessions)'
+    fi
 fi
 
 install -m 755 -- "$repo/launcher/linux/arcode" "$out/arcode"
