@@ -26,8 +26,13 @@ import fs from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
 import { spawnSync } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
 
 const DESKTOP_MARKER = path.join('out', 'main', 'index.js')
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+const SHIM_SOURCE = path.join(REPO_ROOT, 'packaging', 'stock-engine-service.js')
+const SHIM_MARKER = 'arcode-open-source: stock-engine service shim'
+const SERVICE_FLAG = '--service'
 
 // --- anchors -----------------------------------------------------------------
 // Exact substrings from the shipped Electron main bundle. Each one is asserted
@@ -87,6 +92,85 @@ function sha256(text) {
 
 function isPatched(source) {
   return source.includes(MARKER_TEXT) && !source.includes(VERSION_MARK)
+}
+
+// --- engine service shim -----------------------------------------------------
+// The shell spawns `<engine> serve --service` and waits for a `service.json`
+// registration. Only the fork CLI implements that; the published CLI exits 1
+// with its help text. When the engine next to the tree has no `--service`, swap
+// the service chunk for packaging/stock-engine-service.js, which starts a plain
+// `serve` and records the same state file.
+
+function packageRoot(mainPath) {
+  // <pkg>/out/main/index.js
+  return path.resolve(path.dirname(mainPath), '..', '..')
+}
+
+function findServiceChunk(mainPath) {
+  const dir = path.dirname(mainPath)
+  const matches = fs
+    .readdirSync(dir)
+    .filter((name) => /^service-.+\.js$/.test(name))
+    .map((name) => path.join(dir, name))
+  return matches.length === 1 ? matches[0] : null
+}
+
+function findEngine(pkgRoot) {
+  const candidates = [
+    path.join(pkgRoot, 'resources', 'opencode-cli'),
+    path.join(pkgRoot, 'resources', 'opencode-cli.exe'),
+  ]
+  return candidates.find((candidate) => fs.existsSync(candidate)) ?? null
+}
+
+function engineSupportsServiceFlag(enginePath) {
+  // Read in chunks so a 200 MB+ engine never lands in memory whole.
+  const needle = Buffer.from(SERVICE_FLAG, 'latin1')
+  const chunkSize = 8 * 1024 * 1024
+  const overlap = needle.length - 1
+  const fd = fs.openSync(enginePath, 'r')
+  try {
+    const size = fs.fstatSync(fd).size
+    let position = 0
+    let carry = Buffer.alloc(0)
+    while (position < size) {
+      const length = Math.min(chunkSize, size - position)
+      const chunk = Buffer.alloc(length)
+      fs.readSync(fd, chunk, 0, length, position)
+      position += length
+      const window = carry.length ? Buffer.concat([carry, chunk]) : chunk
+      if (window.includes(needle)) return true
+      carry = window.subarray(Math.max(0, window.length - overlap))
+    }
+    return false
+  } finally {
+    fs.closeSync(fd)
+  }
+}
+
+function shimState(mainPath) {
+  const pkgRoot = packageRoot(mainPath)
+  const chunk = findServiceChunk(mainPath)
+  const engine = findEngine(pkgRoot)
+  if (!chunk) return { state: 'no-chunk', chunk: null, engine }
+  const current = fs.readFileSync(chunk, 'utf8')
+  if (current.includes(SHIM_MARKER)) return { state: 'present', chunk, engine }
+  if (!engine) return { state: 'no-engine', chunk, engine }
+  const capable = engineSupportsServiceFlag(engine)
+  return { state: capable ? 'not-needed' : 'needed', chunk, engine, capable }
+}
+
+function installShim(mainPath, flags) {
+  const info = shimState(mainPath)
+  if (info.state !== 'needed') return { ...info, applied: false }
+  const source = fs.readFileSync(SHIM_SOURCE, 'utf8')
+  if (!source.includes(SHIM_MARKER)) {
+    throw new Error(`shim source is missing its marker: ${SHIM_SOURCE}`)
+  }
+  const syntax = syntaxCheck(source, mainPath)
+  if (syntax) throw new Error(`shim fails node --check: ${syntax}`)
+  if (!flags.dryRun) fs.writeFileSync(info.chunk, source, 'utf8')
+  return { ...info, applied: !flags.dryRun, bytes: Buffer.byteLength(source, 'utf8') }
 }
 
 // --- core patch --------------------------------------------------------------
@@ -171,8 +255,15 @@ const beforeBytes = Buffer.byteLength(source, 'utf8')
 
 if (isPatched(source)) {
   const problems = postCheck(source)
+  let shim = null
+  let shimError = null
+  try {
+    shim = installShim(mainPath, flags)
+  } catch (err) {
+    shimError = err.message
+  }
   const syntaxError = problems.length ? null : syntaxCheck(source, mainPath)
-  const ok = problems.length === 0 && !syntaxError
+  const ok = problems.length === 0 && !syntaxError && !shimError
   const payload = {
     ok,
     state: ok ? 'already-patched' : 'check-failed',
@@ -181,12 +272,16 @@ if (isPatched(source)) {
     sha256: sha256(source),
     problems,
     syntaxError,
+    serviceShim: shim,
+    shimError,
   }
   emit(payload, [
     (ok ? 'already patched: ' : 'already marked but invalid: ') + mainPath,
     'sha256: ' + payload.sha256,
     ...problems.map((p) => 'problem: ' + p),
     ...(syntaxError ? ['syntax: ' + syntaxError] : []),
+    ...(shimError ? ['service shim: ' + shimError] : []),
+    ...(shim ? ['service shim: ' + shim.state + (shim.applied ? ' (installed)' : '')] : []),
   ])
   process.exit(ok ? 0 : 1)
 }
@@ -195,6 +290,8 @@ if (flags.check) {
   // Unpatched source: report that a patch is needed without touching the file.
   let planned = null
   try { planned = plan(source) } catch (err) { planned = { error: err.message } }
+  let shim = null
+  try { shim = shimState(mainPath) } catch (err) { shim = { state: 'error', error: err.message } }
   const payload = {
     ok: false,
     state: planned.error ? 'anchor-error' : 'needs-patch',
@@ -203,12 +300,14 @@ if (flags.check) {
     sha256: sha256(source),
     error: planned.error ?? null,
     changes: planned.changes ?? [],
+    serviceShim: shim,
   }
   emit(payload, [
     planned.error
       ? 'check failed: ' + planned.error
       : 'patch needed: ' + mainPath + ' (' + planned.changes.length + ' changes)',
     ...(planned.changes ?? []).map((c) => `  - ${c.id}: ${c.description}`),
+    ...(shim ? ['service shim: ' + shim.state] : []),
   ])
   process.exit(1)
 }
@@ -225,6 +324,8 @@ try {
 }
 
 if (flags.dryRun) {
+  let shim = null
+  try { shim = installShim(mainPath, flags) } catch (err) { shim = { state: 'error', error: err.message } }
   const payload = {
     ok: true,
     state: 'dry-run',
@@ -234,12 +335,14 @@ if (flags.dryRun) {
     sha256Before: sha256(source),
     sha256After: sha256(planned.source),
     changes: planned.changes,
+    serviceShim: shim,
   }
   emit(payload, [
     'dry run: ' + mainPath,
     'bytes: ' + beforeBytes + ' -> ' + payload.bytesAfter,
     'sha256 after: ' + payload.sha256After,
     ...planned.changes.map((c) => `  - ${c.id}: ${c.description} (x${c.occurrences})`),
+    ...(shim ? ['service shim: ' + shim.state] : []),
   ])
   process.exit(0)
 }
@@ -266,22 +369,34 @@ fs.writeFileSync(mainPath, planned.source, 'utf8')
 const afterBytes = Buffer.byteLength(planned.source, 'utf8')
 const afterHash = sha256(planned.source)
 
+let shim = null
+let shimError = null
+try {
+  shim = installShim(mainPath, flags)
+} catch (err) {
+  shimError = err.message
+}
+
 emit(
   {
-    ok: true,
-    state: 'patched',
+    ok: !shimError,
+    state: shimError ? 'shim-failed' : 'patched',
     main: mainPath,
     bytesBefore: beforeBytes,
     bytesAfter: afterBytes,
     sha256Before: sha256(source),
     sha256After: afterHash,
     changes: planned.changes,
+    serviceShim: shim,
+    shimError,
   },
   [
     'patched ' + mainPath,
     'bytes: ' + beforeBytes + ' -> ' + afterBytes,
     'removed: menu guard x1, startup gate x1; 2027.x marks -> !0 x' + planned.counts.remaining,
     'sha256: ' + afterHash,
+    ...(shimError ? ['service shim: ' + shimError] : []),
+    ...(shim ? ['service shim: ' + shim.state + (shim.applied ? ' (installed)' : '')] : []),
   ]
 )
-process.exit(0)
+process.exit(shimError ? 1 : 0)

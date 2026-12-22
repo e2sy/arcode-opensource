@@ -35,6 +35,8 @@ const REQUIRED = [
   'scripts/build.ps1', 'scripts/verify.ps1', 'scripts/package-release.ps1',
   'scripts/build-linux.sh', 'scripts/verify-linux.sh',
   'scripts/package-release-linux.sh', 'scripts/fetch-engine.mjs',
+  'scripts/test-service-shim.mjs',
+  'packaging/stock-engine-service.js',
   'launcher/linux/arcode',
   'installer/arcode-opensource.iss',
   'installer/linux/ai.arcode.desktop', 'installer/linux/ai.arcode.desktop.metainfo.xml',
