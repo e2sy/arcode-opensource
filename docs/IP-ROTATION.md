@@ -14,8 +14,7 @@ CLI build's route prefix. Config and state live in `arcode-egress.json` beside
 | --- | --- | --- |
 | `cloudflare-warp` | Official Cloudflare WARP client | WireGuard-first, proxy-mode recovery, endpoint reset, registration renewal |
 | `wireguard` | Bundled `wireproxy.exe` against user WireGuard profiles | Add configs in Shield -> Advanced -> WireGuard profiles |
-| `tor` | Bundled `tor.exe` with `SIGNAL NEWNYM` | SOCKS on `127.0.0.1:9150`, control on `9151` |
-| `proxy-pool` | HTTP/SOCKS5 proxy list or harvested nodes | `autoHarvest` and `harvestSources` supported |
+| `tor` | Bundled `tor.exe` with `SIGNAL NEWNYM` | SOCKS on `127.0.0.1:9150`, control on `9151` || `proxy-pool` | HTTP/SOCKS5 proxy list or harvested nodes | `autoHarvest` and `harvestSources` supported |
 | `cloudflare-worker` | User-supplied Worker URLs | Each Worker fetches `/cdn-cgi/trace` from its own egress |
 | `ssh-tunnel` | `ssh -D` dynamic port forwarding | Add host, user, port, key in Shield -> Advanced |
 | `auto` | Failover chain through the enabled methods | Default order: WARP, WireGuard, Tor, proxy pool, Worker, SSH |

@@ -168,7 +168,13 @@ function shimState(mainPath) {
   const engine = findEngine(pkgRoot)
   if (!chunk) return { state: 'no-chunk', chunk: null, engine }
   const current = fs.readFileSync(chunk, 'utf8')
-  if (current.includes(SHIM_MARKER)) return { state: 'present', chunk, engine }
+  if (current.includes(SHIM_MARKER)) {
+    // The marker alone is not proof: an older shim version must be replaced
+    // when packaging/stock-engine-service.js changes.
+    const source = fs.readFileSync(SHIM_SOURCE, 'utf8')
+    if (current === source) return { state: 'present', chunk, engine }
+    return { state: 'needed', chunk, engine, capable: engineSupportsServiceFlag(engine) }
+  }
   if (!engine) return { state: 'no-engine', chunk, engine }
   // The bridge answers the /_arcodeapp/egress* routes for both engine
   // prefixes, so the service shim is installed regardless of --service.

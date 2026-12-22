@@ -1,2 +1,4 @@
-a4740c2c6b03cd19ec5d5aae751ec6f9ffdde285546318c22c14340df074ca52  arcode-opensource-2027.2.21.21-v2-beta-win-x64.zip
-8bdf8710507c8350b9e44663b1c167ab67aba747b10996c48637f597b2d84dd5  arcode-opensource-setup.exe
+340f5a70b36276c6d305f4043f26d45863f066339479cd1e496bdd8916e6e69a  arcode-opensource-2027.2.21.21-v2-beta-linux-x64.deb
+383cc9c40857e794148727011eb9b99192c263664ed10a00fe41419157119c2a  arcode-opensource-2027.2.21.21-v2-beta-linux-x64.tar.gz
+8b781e77c0e1bf12d154329b45aa2c395f8cf427fd1bb66bfa48360f9debad44  arcode-opensource-2027.2.21.21-v2-beta-win-x64.zip
+ac7db3d4eebcdec7f2a0b0de1f4dcb0918e30c12913f2e6e866047bc5d7094a0  arcode-opensource-setup.exe

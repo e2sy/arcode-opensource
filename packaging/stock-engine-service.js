@@ -257,8 +257,13 @@ async function ensure(options = {}) {
 
   const proc = startProcess(launchBinary, launchArgs, launchEnv)
   let url
+  let reusedPid
   try {
     url = await waitForUrl(proc, START_TIMEOUT_MS)
+    // A second bridge for the same state file prints the running instance and
+    // exits; adopt that pid instead of recording the short-lived child.
+    const reused = /reused pid (\d+)/.exec(proc.tail())
+    if (reused) reusedPid = Number(reused[1])
   } catch (err) {
     try {
       if (proc.child.pid) process.kill(proc.child.pid, 'SIGKILL')
@@ -271,7 +276,7 @@ async function ensure(options = {}) {
 
   const state = {
     id: randomUUID(),
-    pid: proc.child.pid,
+    pid: reusedPid ?? proc.child.pid,
     url,
     version,
     password: '',

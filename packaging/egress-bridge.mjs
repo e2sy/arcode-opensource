@@ -9,10 +9,16 @@
 //   - /_arcodeapp/egress* and /_olliecode/egress* are answered here
 //   - every other request (including SSE streams) is proxied to the engine
 //
+// One bridge per state file. STARTING A SECOND BRIDGE FOR THE SAME
+// service.json is rejected and reuses the running instance, so repeated
+// window or service starts cannot fan out into hundreds of engine processes.
+// The engine child is reaped when the bridge exits.
+//
 // It also owns the IP rotation methods: Cloudflare WARP (WireGuard-first with
-// proxy-mode recovery for the "Connecting... 26%" / MASQUE failure), bundled
-// Tor, bundled WireGuard (wireproxy), HTTP/SOCKS5 proxy pools, Cloudflare
-// Worker relays, SSH dynamic tunnels, and an auto failover chain.
+// proxy-mode recovery for the "Connecting... 26%" / MASQUE failure), Tor,
+// WireGuard (wireproxy), HTTP/SOCKS5 proxy pools, Cloudflare Worker relays,
+// SSH dynamic tunnels, and an auto failover chain. Bundled helpers are used
+// when present; otherwise the system binaries on PATH are.
 //
 // Zero dependencies. Runs under Node 22+ or Electron with ELECTRON_RUN_AS_NODE=1.
 // Usage:
@@ -28,9 +34,15 @@ import crypto from 'node:crypto'
 import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 
+const IS_WIN = process.platform === 'win32'
+const EXE = IS_WIN ? '.exe' : ''
 const BRIDGE_MARKER = 'arcode-open-source: local egress bridge'
+const BRIDGE_LOCK_ENTRY = 'bridge.json'
 const TRACE_URL = 'https://www.cloudflare.com/cdn-cgi/trace'
-const WARP_INSTALL_URL = 'https://one.dash.cloudflare.com/'
+const WARP_INSTALL_URL = IS_WIN ? 'https://one.dash.cloudflare.com/' : 'https://pkg.cloudflareclient.com/'
+const WARP_DOWNLOAD_URL = IS_WIN
+  ? 'https://pkg.cloudflareclient.com/releases/CloudflareWARP.exe'
+  : 'https://pkg.cloudflareclient.com/'
 const REQUEST_TIMEOUT_MS = 30000
 const ROTATE_TIMEOUT_MS = 45000
 const TRACE_TIMEOUT_MS = 8000
@@ -119,6 +131,25 @@ function configPath(serviceFile) {
   return path.join(path.dirname(serviceFile ?? path.join(os.homedir(), '.local', 'state', 'opencode', 'service.json')), 'arcode-egress.json')
 }
 
+function firstExisting(candidates) {
+  return candidates.find((p) => p && fs.existsSync(p)) ?? null
+}
+
+function pathLookup(names) {
+  const dirs = (process.env.PATH ?? '').split(path.delimiter).filter(Boolean)
+  for (const name of names) {
+    if (path.isAbsolute(name)) {
+      if (fs.existsSync(name)) return name
+      continue
+    }
+    for (const dir of dirs) {
+      const candidate = path.join(dir, name)
+      if (fs.existsSync(candidate)) return candidate
+    }
+  }
+  return null
+}
+
 function run(command, args, opts = {}) {
   return new Promise((resolve) => {
     const timeout = opts.timeout ?? REQUEST_TIMEOUT_MS
@@ -160,23 +191,43 @@ function run(command, args, opts = {}) {
 }
 
 function curlBinary(root) {
-  return path.join(root, 'app', 'deps', 'impersonate', 'curl-impersonate.exe')
+  const bundled = firstExisting([
+    path.join(root, 'app', 'deps', 'impersonate', `curl-impersonate${EXE}`),
+    path.join(root, 'deps', 'impersonate', `curl-impersonate${EXE}`),
+  ])
+  if (bundled) return bundled
+  return pathLookup(IS_WIN ? ['curl.exe', 'curl'] : ['curl-impersonate', 'curl']) ?? 'curl'
 }
 
 function warpCliPath() {
-  const candidates = [
-    path.join(process.env.ProgramFiles ?? 'C:\\Program Files', 'Cloudflare', 'Cloudflare WARP', 'warp-cli.exe'),
-    path.join(process.env['ProgramFiles(x86)'] ?? 'C:\\Program Files (x86)', 'Cloudflare', 'Cloudflare WARP', 'warp-cli.exe'),
-    path.join(process.env.LOCALAPPDATA ?? '', 'Programs', 'Cloudflare', 'Cloudflare WARP', 'warp-cli.exe'),
-  ]
-  return candidates.find((p) => p && fs.existsSync(p)) ?? null
+  const candidates = IS_WIN
+    ? [
+        path.join(process.env.ProgramFiles ?? 'C:\\Program Files', 'Cloudflare', 'Cloudflare WARP', 'warp-cli.exe'),
+        path.join(process.env['ProgramFiles(x86)'] ?? 'C:\\Program Files (x86)', 'Cloudflare', 'Cloudflare WARP', 'warp-cli.exe'),
+        path.join(process.env.LOCALAPPDATA ?? '', 'Programs', 'Cloudflare', 'Cloudflare WARP', 'warp-cli.exe'),
+        path.join(process.env.LOCALAPPDATA ?? '', 'Cloudflare', 'Cloudflare WARP', 'warp-cli.exe'),
+      ]
+    : [
+        '/usr/bin/warp-cli',
+        '/usr/local/bin/warp-cli',
+        '/usr/bin/warp-cli-beta',
+        '/snap/bin/warp-cli',
+        '/opt/cloudflare-warp/bin/warp-cli',
+      ]
+  return firstExisting([process.env.ARCODE_WARP_CLI, process.env.WARP_CLI, ...candidates]) ?? pathLookup([`warp-cli${EXE}`, 'warp-cli'])
 }
 
 function torPaths(root) {
-  const home = path.join(process.env.LOCALAPPDATA ?? os.tmpdir(), 'arcode-rotate', 'tor')
+  const home = IS_WIN
+    ? path.join(process.env.LOCALAPPDATA ?? os.tmpdir(), 'arcode-rotate', 'tor')
+    : path.join(process.env.XDG_STATE_HOME ?? path.join(os.homedir(), '.local', 'state'), 'arcode-rotate', 'tor')
+  const bundled = firstExisting([
+    path.join(root, 'app', 'deps', 'tor', `tor${EXE}`),
+    path.join(root, 'deps', 'tor', `tor${EXE}`),
+  ])
   return {
     home,
-    exe: path.join(root, 'app', 'deps', 'tor', 'tor.exe'),
+    exe: bundled ?? pathLookup([`tor${EXE}`, 'tor']) ?? path.join(root, 'app', 'deps', 'tor', `tor${EXE}`),
     geoip: path.join(root, 'app', 'deps', 'tor', 'geoip'),
     data: path.join(home, 'data'),
     rc: path.join(home, 'torrc'),
@@ -190,7 +241,10 @@ function torPaths(root) {
 }
 
 function wireproxyPath(root) {
-  return path.join(root, 'app', 'deps', 'wireproxy', 'wireproxy.exe')
+  return firstExisting([
+    path.join(root, 'app', 'deps', 'wireproxy', `wireproxy${EXE}`),
+    path.join(root, 'deps', 'wireproxy', `wireproxy${EXE}`),
+  ]) ?? pathLookup([`wireproxy${EXE}`, 'wireproxy']) ?? path.join(root, 'app', 'deps', 'wireproxy', `wireproxy${EXE}`)
 }
 
 function portOpen(port, host = '127.0.0.1') {
@@ -239,7 +293,7 @@ function capabilities(root) {
     torPortOpen: false,
     activeTorPort: tor.socksPort,
     wireguardBundled: fs.existsSync(wireproxyPath(root)),
-    sshInstalled: process.platform !== 'win32',
+    sshInstalled: !!pathLookup([`ssh${EXE}`, 'ssh']),
     curlBundled: fs.existsSync(curl),
     platform: process.platform,
   }
@@ -264,6 +318,7 @@ async function refreshCapabilities(caps, root) {
   caps.torPortOpen = await portOpen(tor.socksPort)
   caps.activeTorPort = tor.socksPort
   caps.wireguardBundled = fs.existsSync(wireproxyPath(root))
+  caps.sshInstalled = !!pathLookup([`ssh${EXE}`, 'ssh'])
   caps.curlBundled = fs.existsSync(curlBinary(root))
   return caps
 }
@@ -291,7 +346,7 @@ async function waitWarpConnected(exe, seconds) {
 // trace verify actual traffic instead of trusting the client's own status.
 async function fixWarp(root, caps, config) {
   const exe = warpCliPath()
-  if (!exe) throw new Error('warp-cli.exe not found. Install Cloudflare WARP first.')
+  if (!exe) throw new Error(`warp-cli not found on this ${process.platform} host. Install Cloudflare WARP first.`)
   const curl = curlBinary(root)
   const proxyPort = 40000
 
@@ -328,7 +383,7 @@ async function fixWarp(root, caps, config) {
 
 async function rotateWarp(root, caps, config) {
   const exe = warpCliPath()
-  if (!exe) throw new Error('warp-cli.exe not found. Install Cloudflare WARP first.')
+  if (!exe) throw new Error(`warp-cli not found on this ${process.platform} host. Install Cloudflare WARP first.`)
   const curl = curlBinary(root)
   const status = await warpRun(exe, ['status'], { timeout: 5000 })
   const text = (status.stdout || status.stderr).trim()
@@ -367,7 +422,7 @@ async function rotateWarp(root, caps, config) {
 
 async function ensureTor(root) {
   const tor = torPaths(root)
-  if (!fs.existsSync(tor.exe)) throw new Error('tor.exe not found at app\\deps\\tor\\tor.exe')
+  if (!fs.existsSync(tor.exe)) throw new Error(`tor not found (looked for ${tor.exe}). Install Tor or restore app/deps/tor.`)
   if (await portOpen(tor.socksPort) && await portOpen(tor.controlPort)) return { started: false, ...tor }
 
   await fsp.mkdir(tor.data, { recursive: true })
@@ -475,7 +530,7 @@ function wireproxyConfig(profileText, listenPort) {
 let wireproxyChild = null
 async function rotateWireguard(config, root, startPort = 9080) {
   const exe = wireproxyPath(root)
-  if (!fs.existsSync(exe)) throw new Error('wireproxy.exe not found at app\\deps\\wireproxy\\wireproxy.exe')
+  if (!fs.existsSync(exe)) throw new Error(`wireproxy not found (looked for ${exe}). Restore app/deps/wireproxy or add wireproxy to PATH.`)
   const enabled = (config.wireguardProfiles ?? []).filter((p) => p.enabled !== false && p.conf)
   if (enabled.length === 0) throw new Error('No WireGuard .conf profiles configured')
   const curl = curlBinary(root)
@@ -575,6 +630,8 @@ async function rotateWorker(config, root) {
 
 let sshChild = null
 async function rotateSsh(config, root) {
+  const ssh = pathLookup([`ssh${EXE}`, 'ssh'])
+  if (!ssh) throw new Error('ssh not found on PATH')
   const tunnels = (config.sshTunnels ?? []).filter((t) => t.enabled !== false && t.host)
   if (tunnels.length === 0) throw new Error('No SSH tunnels configured')
   const index = ((config.activeSshIndex ?? -1) + 1) % tunnels.length
@@ -588,7 +645,7 @@ async function rotateSsh(config, root) {
     try { sshChild.kill('SIGTERM') } catch {}
     sshChild = null
   }
-  const child = spawn('ssh', args, { detached: true, windowsHide: true, stdio: 'ignore' })
+  const child = spawn(ssh, args, { detached: true, windowsHide: true, stdio: 'ignore' })
   child.unref()
   sshChild = child
   const curl = curlBinary(root)
@@ -717,10 +774,9 @@ function startEngine(opts) {
   delete env.OPENCODE_SERVER_USERNAME
   // Windows .cmd/.bat launchers require cmd.exe; Node rejects them with EINVAL
   // when spawned directly.
-  const isBatch = /\.cmd$/i.test(engine) || /\.bat$/i.test(engine)
-  const command = isBatch ? `"${engine}" ${args.map((a) => `"${a}"`).join(' ')}` : engine
-  const spawnArgs = isBatch ? [] : args
-  const child = spawn(command, spawnArgs, {
+  const isBatch = IS_WIN && /\.(cmd|bat)$/i.test(engine)
+  const command = isBatch ? `"${engine}"` : engine
+  const child = spawn(command, args, {
     windowsHide: true,
     shell: isBatch,
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -747,11 +803,52 @@ async function waitEngineUrl(proc, timeoutMs = 120000) {
   throw new Error('Timed out waiting for the engine to listen: ' + proc.tail().trim().slice(-400))
 }
 
+function isAlive(pid) {
+  if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0) return false
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (err) {
+    return err?.code === 'EPERM'
+  }
+}
+
+// A second bridge for the same state file would spawn a second engine, and
+// the shell retries service starts, so without this one per window you end up
+// with hundreds of engine processes. The lock file records the live bridge pid
+// and URL; a dead pid is ignored and replaced.
+async function claimBridgeLock(stateFile) {
+  const lockFile = path.join(path.dirname(stateFile), BRIDGE_LOCK_ENTRY)
+  try {
+    const saved = JSON.parse(await fsp.readFile(lockFile, 'utf8'))
+    if (saved && isAlive(saved.pid) && saved.pid !== process.pid) {
+      return { reuse: saved, lockFile }
+    }
+  } catch {}
+  await fsp.mkdir(path.dirname(lockFile), { recursive: true })
+  return { reuse: null, lockFile }
+}
+
+function releaseBridgeLock(lockFile) {
+  try {
+    const saved = JSON.parse(fs.readFileSync(lockFile, 'utf8'))
+    if (saved?.pid === process.pid) fs.rmSync(lockFile, { force: true })
+  } catch {}
+}
+
 async function main() {
   const opts = parseArgs(process.argv.slice(2))
   const root = repoRoot()
   const stateFile = opts.state ?? path.join(os.homedir(), '.local', 'state', 'opencode', 'service.json')
   const file = configPath(stateFile)
+
+  const lock = await claimBridgeLock(stateFile)
+  if (lock.reuse) {
+    // Another bridge already serves this state file: print its URL and exit,
+    // so the caller adopts the running instance instead of spawning an engine.
+    console.log(`${BRIDGE_MARKER} listening on ${lock.reuse.url} (reused pid ${lock.reuse.pid})`)
+    process.exit(0)
+  }
 
   let saved = {}
   try {
@@ -761,11 +858,17 @@ async function main() {
   const state = { ...defaultState(), ...(saved.state ?? {}) }
   state.rotating = false
   let writeTimer = null
+  const writeNow = () => fsp.writeFile(file, JSON.stringify({ config, state }, null, 2), 'utf8').catch(() => {})
   const persist = () => {
     if (writeTimer) clearTimeout(writeTimer)
     writeTimer = setTimeout(() => {
-      fsp.writeFile(file, JSON.stringify({ config, state }, null, 2), 'utf8').catch(() => {})
+      writeTimer = null
+      writeNow()
     }, STATE_SAVE_DEBOUNCE_MS)
+  }
+  const flush = async () => {
+    if (writeTimer) { clearTimeout(writeTimer); writeTimer = null }
+    await writeNow()
   }
 
   const proc = startEngine(opts)
@@ -791,7 +894,7 @@ async function main() {
           await refreshCapabilities(caps, root)
           if (req.method === 'POST') {
             Object.assign(config, body.config ?? body)
-            persist()
+            await flush()
           }
           sendJson(res, 200, { config, state, capabilities: caps })
           return
@@ -808,7 +911,7 @@ async function main() {
               state.lastProbeLatencyMs = checked.latencyMs
             }
           }
-          persist()
+          await flush()
           sendJson(res, 200, { ok: true, config, state, capabilities: caps })
           return
         }
@@ -827,7 +930,7 @@ async function main() {
             state.lastStatus = 'error'
             state.lastError = checked.error
           }
-          persist()
+          await flush()
           sendJson(res, 200, { ok: checked.ok, config, state, probe: checked })
           return
         }
@@ -837,7 +940,7 @@ async function main() {
             return
           }
           state.rotating = true
-          persist()
+          await flush()
           const fromIp = state.currentIp
           const requested = body.method && METHODS.includes(body.method) ? body.method : config.activeMethod ?? 'auto'
           const order = requested === 'auto'
@@ -860,7 +963,7 @@ async function main() {
           if (!outcome) {
             state.lastStatus = 'error'
             state.lastError = lastError
-            persist()
+            await flush()
             sendJson(res, 200, {
               ok: false,
               config,
@@ -870,7 +973,7 @@ async function main() {
             return
           }
           const entry = recordRotation(state, config, outcome, usedMethod, fromIp)
-          persist()
+          await flush()
           sendJson(res, 200, {
             ok: true,
             config,
@@ -894,10 +997,15 @@ async function main() {
           let downloadUrl = null
           if (!exe) {
             ok = false
-            output = 'warp-cli.exe not found'
+            output = IS_WIN
+              ? 'warp-cli.exe not found. Use action "install" or install Cloudflare WARP manually.'
+              : 'warp-cli not found. Use action "install" or install cloudflare-warp from pkg.cloudflareclient.com.'
             downloadUrl = WARP_INSTALL_URL
           } else if (action === 'status') {
             const status = await warpRun(exe, ['status'], { timeout: 5000 })
+            output = (status.stdout || status.stderr).trim()
+          } else if (action === 'version') {
+            const status = await warpRun(exe, ['--version'], { timeout: 5000 })
             output = (status.stdout || status.stderr).trim()
           } else if (action === 'connect') {
             const result = await warpRun(exe, ['connect'], { timeout: 30000 })
@@ -910,18 +1018,46 @@ async function main() {
           } else if (action === 'fix') {
             const fixed = await fixWarp(root, caps, config)
             output = `WARP connected via ${fixed.protocol}, ip=${fixed.trace.ip} colo=${fixed.trace.colo}`
-          } else if (action === 'install') {
+          } else if (action === 'install' || action === 'update') {
             downloadUrl = WARP_INSTALL_URL
-            output = 'Downloading the official Cloudflare WARP installer...'
-            const installer = path.join(os.tmpdir(), 'CloudflareWARP.exe')
-            const dl = await run(curlBinary(root), ['-L', '-sS', '-o', installer, 'https://pkg.cloudflareclient.com/releases/CloudflareWARP.exe'], { timeout: 60000 })
-            if (dl.ok && fs.existsSync(installer)) {
-              const spawned = spawn(installer, [], { detached: true, windowsHide: true, stdio: 'ignore' })
-              spawned.unref()
-              output = 'Launched the official Cloudflare WARP installer.'
+            if (IS_WIN) {
+              output = action === 'update'
+                ? 'Updating Cloudflare One Client via winget...'
+                : 'Downloading the official Cloudflare WARP installer...'
+              const winget = pathLookup(['winget.exe'])
+              if (action === 'update' && winget) {
+                const up = await run(winget, ['upgrade', '--id', 'Cloudflare.Warp', '--silent', '--accept-package-agreements', '--accept-source-agreements'], { timeout: 180000 })
+                ok = up.ok
+                output = ((up.stdout || up.stderr) || output).trim()
+              } else {
+                const installer = path.join(os.tmpdir(), 'CloudflareWARP.exe')
+                const dl = await run(curlBinary(root), ['-L', '-sS', '-o', installer, WARP_DOWNLOAD_URL], { timeout: 60000 })
+                if (dl.ok && fs.existsSync(installer)) {
+                  const spawned = spawn(installer, [], { detached: true, windowsHide: true, stdio: 'ignore' })
+                  spawned.unref()
+                  output = 'Launched the official Cloudflare WARP installer.'
+                } else {
+                  ok = false
+                  output = 'Download failed; open the Cloudflare WARP download page manually.'
+                }
+              }
             } else {
-              ok = false
-              output = 'Download failed; open the Cloudflare WARP download page manually.'
+              const isRoot = typeof process.getuid === 'function' && process.getuid() === 0
+              const apt = pathLookup(['apt-get'])
+              if (action === 'update' && isRoot && apt) {
+                const up = await run(apt, ['update'], { timeout: 120000 })
+                if (up.ok) {
+                  const ins = await run(apt, ['install', '-y', 'cloudflare-warp'], { timeout: 180000 })
+                  ok = ins.ok
+                  output = ((ins.stdout || ins.stderr) || 'cloudflare-warp updated').trim()
+                } else {
+                  ok = false
+                  output = ((up.stdout || up.stderr) || 'apt-get update failed').trim()
+                }
+              } else {
+                ok = false
+                output = 'Install or update cloudflare-warp as root: curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg | sudo gpg --dearmor -o /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg && echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ $(. /etc/os-release; echo $VERSION_CODENAME) main" | sudo tee /etc/apt/sources.list.d/cloudflare-client.list && sudo apt-get update && sudo apt-get install -y cloudflare-warp'
+              }
             }
           } else {
             ok = false
@@ -1028,14 +1164,16 @@ async function main() {
 
   server.listen(Number(opts.port ?? 0), opts.host ?? '127.0.0.1', () => {
     const { port } = server.address()
-    console.log(`${BRIDGE_MARKER} listening on http://127.0.0.1:${port}`)
+    const url = `http://127.0.0.1:${port}`
+    fsp.writeFile(lock.lockFile, JSON.stringify({ pid: process.pid, url, enginePid: proc.child.pid, startedAt: Date.now() }), 'utf8').catch(() => {})
+    console.log(`${BRIDGE_MARKER} listening on ${url}`)
   })
 
   let stopping = false
   const stopChild = (child) => {
     if (!child || child.killed) return
     try {
-      if (process.platform === 'win32') {
+      if (IS_WIN) {
         spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' }).unref()
       } else {
         child.kill('SIGTERM')
@@ -1049,12 +1187,15 @@ async function main() {
     stopChild(proc.child)
     stopChild(wireproxyChild)
     stopChild(sshChild)
+    releaseBridgeLock(lock.lockFile)
     setTimeout(() => process.exit(0), 300).unref()
   }
   process.on('SIGTERM', shutdown)
   process.on('SIGINT', shutdown)
+  process.on('exit', () => releaseBridgeLock(lock.lockFile))
   proc.child.once('exit', () => {
     server.close()
+    releaseBridgeLock(lock.lockFile)
     process.exit(0)
   })
 }

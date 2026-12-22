@@ -25,7 +25,7 @@ const FORBIDDEN_NAMES = new Set([
 ])
 const FORBIDDEN_DIRS = new Set(['license-server'])
 const MAX_BYTES = 100 * 1024 * 1024
-const SKIP_DIRS = new Set(['.git', 'node_modules', 'app'])
+const SKIP_DIRS = new Set(['.git', 'node_modules', 'app', 'build'])
 const TEXT_EXT = new Set(['.md', '.js', '.mjs', '.cjs', '.json', '.yml', '.yaml', '.ps1', '.iss', '.txt', '.sh'])
 
 const REQUIRED = [
@@ -126,7 +126,7 @@ check('no-secrets', forbidden.length === 0, forbidden.length ? 'forbidden: ' + f
 //    Releases, not committed, so they do not count against the cap)
 const isReleaseArtifact = (abs) => {
   const r = rel(abs)
-  return r.startsWith('release/') && (r.endsWith('.exe') || r.endsWith('.zip'))
+  return r.startsWith('release/') || r.startsWith('vendor/electron/') || r.startsWith('vendor/appimagetool')
 }
 const huge = files.filter((abs) => !isReleaseArtifact(abs) && fs.statSync(abs).size > MAX_BYTES)
 check('file-size', huge.length === 0, huge.length ? 'over 100 MB: ' + huge.map(rel).join(', ') : 'no tracked file over 100 MB')

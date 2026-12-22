@@ -61,7 +61,7 @@ artifacts=("$tarball")
 # --- .deb --------------------------------------------------------------------
 if [ "$want_deb" -eq 1 ]; then
     command -v dpkg-deb >/dev/null 2>&1 || die 'dpkg-deb not found (install dpkg-dev)'
-    stage=$repo/build/linux/deb
+    stage=${TMPDIR:-/tmp}/arcode-deb-stage
     rm -rf -- "$stage"
     root=$stage/arcode
     mkdir -p -- "$root/DEBIAN" "$root/opt/arcode" "$root/usr/bin" \
@@ -110,6 +110,9 @@ EOF
 
     deb=$release/$base.deb
     rm -f -- "$deb"
+    # WSL/NTFS mounts expose directories as 0777; dpkg-deb requires 0755-0775.
+    chmod 0755 -- "$root/DEBIAN"
+    chmod 0644 -- "$root/DEBIAN/control"
     dpkg-deb --root-owner-group --build "$root" "$deb" >/dev/null
     printf '  %s\n' "$(du -h -- "$deb" | cut -f1)"
     artifacts+=("$deb")
