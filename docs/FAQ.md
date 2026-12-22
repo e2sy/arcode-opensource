@@ -27,8 +27,10 @@ Installer if you want Start-menu integration and an uninstaller. Portable zip
 if you want to run from a folder or USB stick.
 
 **SmartScreen warned me. Is it safe?**
-The binaries are unsigned, so SmartScreen shows a reputation warning for a new
-publisher. Compare the file's SHA-256 with `SHA256SUMS.txt` from the release.
+The release binaries are unsigned, so SmartScreen shows a reputation prompt for
+a new publisher. Compare the file's SHA-256 with `SHA256SUMS.txt` from the
+release. Signing is wired into the build scripts — see
+[`CODE-SIGNING.md`](CODE-SIGNING.md).
 
 **Does it need Node.js or any runtime installed?**
 No. Electron and the engine ship inside the app folder.

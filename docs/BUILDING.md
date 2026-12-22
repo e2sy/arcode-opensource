@@ -79,6 +79,28 @@ Output: `release\arcode-opensource-2027.2.21.21-v2-beta-win-x64.zip` and
 
 Output: `release\arcode-opensource-setup.exe`.
 
+### 6. Sign the binaries
+
+`package-release.ps1` signs automatically when a certificate is configured:
+
+```powershell
+$env:ARCODE_SIGN_THUMBPRINT = '<cert thumbprint in CurrentUser\My>'
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build.ps1
+```
+
+or point `ARCODE_SIGN_PFX` (+ `ARCODE_SIGN_PFX_PASSWORD`) at a `.pfx`. Signing
+one file by hand:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\sign-windows.ps1 `
+  -Path release\arcode-opensource-setup.exe,app\arcode.exe `
+  -Thumbprint <thumbprint>
+```
+
+`sign-windows.ps1` locates `signtool.exe`, or fetches it from the
+`Microsoft.Windows.SDK.BuildTools` NuGet package. Certificates, CI recipes and
+what should not be re-signed: [CODE-SIGNING.md](CODE-SIGNING.md).
+
 ## Output layout
 
 ```
@@ -96,7 +118,7 @@ release/
 | `patch aborted: ... anchor found 0x` | The main bundle changed; update anchors in `scripts/apply-opensource-patch.mjs` |
 | `app and src main bundles differ` | Run `scripts\build.ps1` to re-stage `src` into `app` |
 | `tar failed` | Ensure `C:\Windows\System32\tar.exe` exists (Windows 10 1803+) |
-| Antivirus flags the zip | Normal for unsigned Electron apps; sign the binaries for distribution |
+| Antivirus flags the zip | Unsigned Electron bundles score high on heuristics; sign them — see [CODE-SIGNING.md](CODE-SIGNING.md) |
 
 ## Rebuilding from scratch
 

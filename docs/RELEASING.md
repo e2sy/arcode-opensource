@@ -54,6 +54,10 @@ release**, choose the tag, and attach the three files from `release/`.
 - [ ] `node scripts\apply-opensource-patch.mjs app` reports "already patched"
 - [ ] No `private.pem`, `licenses.json`, or license-server files in the tree
 - [ ] Version in `app\VERSION`, `package.json`, and `CHANGELOG.md` agree
+- [ ] `release\arcode-opensource-setup.exe` and `app\arcode.exe` carry the
+      Authenticode signature (set `ARCODE_SIGN_THUMBPRINT` / `ARCODE_SIGN_PFX`,
+      or run `scripts\sign-windows.ps1` after the build — see
+      [CODE-SIGNING.md](CODE-SIGNING.md))
 
 ## Version bumps
 

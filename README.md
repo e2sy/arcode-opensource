@@ -158,9 +158,12 @@ Grab the latest from **[Releases](https://github.com/e2sy/arcode-opensource/rele
 | `arcode-opensource-2027.2.21.21-v2-beta-win-x64.zip` | 392 MB | Portable tree — run from a folder or USB stick |
 | `SHA256SUMS.txt` | 213 B | Verify the download before you run it |
 
-No code-signing certificate is attached to the builds, so SmartScreen may show
-a reputation prompt on first launch. Compare the file's SHA-256 with
-`SHA256SUMS.txt` or check the release page.
+The current release binaries are unsigned, so SmartScreen may show a
+reputation prompt on first launch. Compare the file's SHA-256 with
+`SHA256SUMS.txt` or check the release page. Signing is wired into the build:
+set `ARCODE_SIGN_THUMBPRINT` or `ARCODE_SIGN_PFX` and `package-release.ps1`
+signs the launcher and installer — the certificate routes and the full
+pipeline are in [`docs/CODE-SIGNING.md`](docs/CODE-SIGNING.md).
 
 ### Linux x64 / arm64
 
@@ -416,8 +419,10 @@ Run `node scripts/fetch-engine.mjs --target <tree>/desktop-pkg/resources`, or
 rebuild with `scripts/build-linux.sh`.
 
 **SmartScreen warned me. Is it safe?**
-The binaries are unsigned, so SmartScreen shows a reputation prompt for a new
-publisher. Compare the file's SHA-256 with `SHA256SUMS.txt`.
+The release binaries are unsigned, so SmartScreen shows a reputation prompt
+for a new publisher. Compare the file's SHA-256 with `SHA256SUMS.txt`.
+[`docs/CODE-SIGNING.md`](docs/CODE-SIGNING.md) explains the prompt and the
+signing pipeline.
 
 More answers: [`docs/FAQ.md`](docs/FAQ.md) and [`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md).
 
