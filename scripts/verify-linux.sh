@@ -142,15 +142,22 @@ if [ -n "$app" ]; then
     section 'Engine integrity'
     engine=$app/desktop-pkg/resources/opencode-cli
     hash_file=$app/desktop-pkg/resources/opencode-cli.hash
-    if [ -f "$engine" ] && [ -f "$hash_file" ]; then
+    if [ ! -f "$engine" ]; then
+        fail "engine binary missing: desktop-pkg/resources/opencode-cli (the app crashes with ENOENT)"
+    elif [ ! -x "$engine" ]; then
+        fail "engine binary not executable: desktop-pkg/resources/opencode-cli"
+    elif [ -f "$hash_file" ]; then
         expected=$(tr -d '[:space:]' < "$hash_file" | tr 'A-Z' 'a-z')
         actual=$(sha "$engine")
         if [ "$expected" = "$actual" ]; then pass "opencode-cli sha256 matches .hash (${actual:0:16}...)"
         else fail "opencode-cli sha256 mismatch: expected $expected got $actual"; fi
-    elif [ -f "$engine" ]; then
-        skip 'engine present without .hash (built without sha256sum)'
     else
-        skip 'engine not staged'
+        skip 'engine present without .hash'
+    fi
+    if [ -f "$app/desktop-pkg/resources/opencode-cli.version" ]; then
+        pass "engine version recorded: $(tr -d '[:space:]' < "$app/desktop-pkg/resources/opencode-cli.version")"
+    else
+        fail 'engine version file missing: desktop-pkg/resources/opencode-cli.version'
     fi
 
     section 'Source parity'

@@ -137,12 +137,34 @@ staged/source bundle parity, desktop entry keys, AppStream id + launchable
 
 ## The engine binary
 
-The Electron shell starts without it; sessions need `resources/opencode-cli`
-(no `.exe` on Linux; the bundle also accepts `opencode`). The build script
-copies `vendor/opencode-cli` or `vendor/opencode-cli-linux-<arch>` into the
-staged tree if you provide one. `resources/opencode-cli.version` must exist for
-the shell to discover it. Optional offline helpers (`deps/`, `freebuff/`) are
-Windows binaries and are not part of the Linux tree.
+The Electron shell spawns `<app>/resources/opencode-cli` and crashes the session
+with `ENOENT` when it is absent, so the build resolves it as a required step:
+
+```bash
+node scripts/fetch-engine.mjs --target build/linux/arcode/desktop-pkg/resources
+```
+
+Resolution order:
+
+1. `--engine-from <file>` (or `--from` to the script directly)
+2. `vendor/opencode-cli-linux-<arch>`, then `vendor/opencode-cli`
+3. the npm package `opencode-linux-<arch>` (official build, integrity checked)
+4. the `sst/opencode` GitHub release asset `opencode-linux-<arch>.tar.gz`
+
+Writes `opencode-cli`, `opencode-cli.version` (read by the shell to discover
+the engine) and `opencode-cli.hash` (checked by `verify-linux.sh`).
+
+```bash
+bash scripts/build-linux.sh --skip-engine            # opt out, app will not run sessions
+bash scripts/build-linux.sh --engine-from /usr/local/bin/opencode
+bash scripts/build-linux.sh --engine-version 1.19.6
+bash scripts/build-linux.sh --engine-source npm      # skip the vendor probe
+```
+
+Offline machines: drop a Linux build at `vendor/opencode-cli-linux-x64` (or
+`-arm64`) before building, or copy one from a machine that has it. The launcher
+also seeds the binary from an `opencode` already on `PATH`, and
+`installer/linux/install.sh` resolves it into an installed tree.
 
 ## Native modules
 

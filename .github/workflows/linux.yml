@@ -75,12 +75,15 @@ jobs:
       - name: Package tarball
         run: bash scripts/package-release-linux.sh --arch x64
 
-      - name: Tarball carries runtime dependencies
+      - name: Tarball carries runtime dependencies and the engine
         run: |
-          tar -tzf release/arcode-opensource-*-linux-x64.tar.gz | \
-            grep -qE '^\./desktop-pkg/node_modules/@lydell/node-pty/index\.js$' || \
-            tar -tzf release/arcode-opensource-*-linux-x64.tar.gz | \
-            grep -qE '^desktop-pkg/node_modules/@lydell/node-pty/index\.js$'
+          set -e
+          tarball=$(ls release/arcode-opensource-*-linux-x64.tar.gz | head -n1)
+          listing=$(tar -tzf "$tarball")
+          echo "$listing" | grep -qE '(^|/)desktop-pkg/node_modules/@lydell/node-pty/index\.js$'
+          echo "$listing" | grep -qE '(^|/)desktop-pkg/resources/opencode-cli$'
+          echo "$listing" | grep -qE '(^|/)desktop-pkg/resources/opencode-cli\.version$'
+          echo 'tarball complete'
 
       - uses: actions/upload-artifact@v4
         with:

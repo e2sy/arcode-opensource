@@ -45,6 +45,34 @@ if [ ! -x "$electron" ]; then
     exit 78
 fi
 
+# --- engine binary -----------------------------------------------------------
+# The shell spawns <app>/resources/opencode-cli and aborts the session with
+# ENOENT when it is missing. Self-heal from a CLI already on PATH so an
+# installed tree keeps working after an upgrade of the engine.
+engine=$app_dir/resources/opencode-cli
+if [ ! -x "$engine" ]; then
+    path_engine=$(command -v opencode 2>/dev/null || true)
+    if [ -n "$path_engine" ] && [ -x "$path_engine" ]; then
+        if cp -- "$path_engine" "$engine" 2>/dev/null && chmod 755 -- "$engine" 2>/dev/null; then
+            version=$("$path_engine" --version 2>/dev/null | head -n1 | tr -d '[:space:]')
+            [ -n "$version" ] || version=0.0.0-local
+            printf '%s\n' "$version" > "$app_dir/resources/opencode-cli.version" 2>/dev/null || true
+            if command -v sha256sum >/dev/null 2>&1; then
+                sha256sum "$engine" | awk '{print $1}' > "$app_dir/resources/opencode-cli.hash" 2>/dev/null || true
+            fi
+            printf 'arcode: engine seeded from %s (%s)\n' "$path_engine" "$version" >&2
+        fi
+    fi
+fi
+if [ ! -x "$engine" ]; then
+    printf 'arcode: engine binary missing: %s\n' "$engine" >&2
+    printf 'arcode: the window opens, sessions cannot start.\n' >&2
+    printf 'arcode: fix with one of:\n' >&2
+    printf '  node scripts/fetch-engine.mjs --target "%s"\n' "$app_dir/resources" >&2
+    printf '  install an opencode CLI on PATH, then relaunch\n' >&2
+    printf '  reinstall with installer/linux/install.sh\n' >&2
+fi
+
 # --- sandbox selection -------------------------------------------------------
 # Chromium needs either a root-owned setuid chrome-sandbox or unprivileged user
 # namespaces. Portable installs cannot carry setuid bits through a tar archive,
