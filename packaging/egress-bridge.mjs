@@ -746,6 +746,16 @@ function isHtmlResponse(upstream) {
   return type.includes('text/html')
 }
 
+// The fork engine generates a random server password when none is supplied
+// and prints it on stdout; every /api/* request must carry it as Basic auth
+// (username `opencode`). The stock engine prints nothing and needs no auth.
+const ENGINE_PASSWORD_PATTERN = /server password\s+(\S+)/i
+
+function engineBasicAuth(password) {
+  if (!password) return null
+  return 'Basic ' + Buffer.from(`opencode:${password}`).toString('base64')
+}
+
 function compatDirectory(url) {
   const raw =
     url.searchParams.get('location[directory]') ??
@@ -754,7 +764,7 @@ function compatDirectory(url) {
   return raw || process.cwd()
 }
 
-function queryEngineJson(upstreamUrl, pathname, params) {
+function queryEngineJson(upstreamUrl, pathname, params, authHeader) {
   return new Promise((resolve) => {
     let target
     try {
@@ -772,7 +782,7 @@ function queryEngineJson(upstreamUrl, pathname, params) {
         port: target.port,
         path: target.pathname + target.search,
         method: 'GET',
-        headers: { accept: 'application/json' },
+        headers: { accept: 'application/json', ...(authHeader ? { authorization: authHeader } : {}) },
       },
       (res) => {
         const chunks = []
@@ -804,7 +814,7 @@ function queryEngineJson(upstreamUrl, pathname, params) {
   })
 }
 
-async function compatApiResponse(method, url, upstreamUrl) {
+async function compatApiResponse(method, url, upstreamUrl, authHeader) {
   const pathname = url.pathname
   const verb = method.toUpperCase()
   const directory = compatDirectory(url)
@@ -821,7 +831,7 @@ async function compatApiResponse(method, url, upstreamUrl) {
       return { status: 200, body: [{ type: 'directory', path: path.join(os.homedir(), '.config', 'opencode') }] }
     }
     if (pathname === '/api/vcs') {
-      const info = await queryEngineJson(upstreamUrl, '/vcs', { directory })
+      const info = await queryEngineJson(upstreamUrl, '/vcs', { directory }, authHeader)
       const branch = {}
       if (info && typeof info === 'object') {
         if (typeof info.branch === 'string') branch.current = info.branch
@@ -833,7 +843,7 @@ async function compatApiResponse(method, url, upstreamUrl) {
     if (pathname === '/api/vcs/branch') return { status: 200, body: located([]) }
     if (pathname === '/api/vcs/diff') {
       const mode = url.searchParams.get('mode') === 'branch' ? 'branch' : 'git'
-      const files = await queryEngineJson(upstreamUrl, '/vcs/diff', { directory, mode })
+      const files = await queryEngineJson(upstreamUrl, '/vcs/diff', { directory, mode }, authHeader)
       const data = Array.isArray(files)
         ? files.map((item) => ({
             file: item?.file ?? item?.path ?? '',
@@ -845,7 +855,7 @@ async function compatApiResponse(method, url, upstreamUrl) {
       return { status: 200, body: located(data) }
     }
     if (pathname === '/api/vcs/status') {
-      const files = await queryEngineJson(upstreamUrl, '/vcs/status', { directory })
+      const files = await queryEngineJson(upstreamUrl, '/vcs/status', { directory }, authHeader)
       const data = Array.isArray(files)
         ? files.map((item) => ({
             file: item?.file ?? item?.path ?? '',
@@ -857,7 +867,7 @@ async function compatApiResponse(method, url, upstreamUrl) {
       return { status: 200, body: located(data) }
     }
     if (pathname === '/api/mcp') {
-      const statuses = await queryEngineJson(upstreamUrl, '/mcp', { directory })
+      const statuses = await queryEngineJson(upstreamUrl, '/mcp', { directory }, authHeader)
       const data = []
       if (statuses && typeof statuses === 'object') {
         for (const [name, value] of Object.entries(statuses)) {
@@ -910,7 +920,7 @@ async function compatApiResponse(method, url, upstreamUrl) {
       }
     }
     if (pathname === '/api/project') {
-      const projects = await queryEngineJson(upstreamUrl, '/project', { directory })
+      const projects = await queryEngineJson(upstreamUrl, '/project', { directory }, authHeader)
       const data = Array.isArray(projects)
         ? projects.map((project) => ({
             id: project?.id ?? '',
@@ -965,7 +975,7 @@ async function compatApiResponse(method, url, upstreamUrl) {
     const agentMatch = /^\/api\/agent\/([^/]+)$/.exec(pathname)
     if (agentMatch) {
       const agentID = decodeURIComponent(agentMatch[1])
-      const agents = await queryEngineJson(upstreamUrl, '/api/agent', { directory })
+      const agents = await queryEngineJson(upstreamUrl, '/api/agent', { directory }, authHeader)
       const list = Array.isArray(agents?.data) ? agents.data : []
       const found = list.find((agent) => agent?.id === agentID || agent?.name === agentID)
       if (found) return { status: 200, body: located(found) }
@@ -1004,11 +1014,12 @@ function parseBody(buffer) {
   }
 }
 
-function proxyToEngine(req, res, upstreamUrl, body) {
+function proxyToEngine(req, res, upstreamUrl, body, authHeader) {
   const target = new URL(req.url, upstreamUrl)
   const headers = { ...req.headers }
   delete headers.host
   delete headers.connection
+  if (authHeader) headers.authorization = authHeader
   const forwarded = http.request(
     {
       hostname: target.hostname,
@@ -1023,7 +1034,7 @@ function proxyToEngine(req, res, upstreamUrl, body) {
         // Stock engine SPA fallback: answer with compat JSON instead of
         // letting the renderer throw UnsupportedContentType: text/html.
         upstream.resume()
-        compatApiResponse(req.method ?? 'GET', target, upstreamUrl)
+        compatApiResponse(req.method ?? 'GET', target, upstreamUrl, authHeader)
           .then((result) => respondCompat(res, result))
           .catch((err) => {
             if (!res.headersSent) sendJson(res, 500, { error: `Route compat failed: ${err.message}` })
@@ -1070,9 +1081,24 @@ function startEngine(opts) {
 
 async function waitEngineUrl(proc, timeoutMs = 120000) {
   const deadline = Date.now() + timeoutMs
+  let url = null
+  let passwordDeadline = 0
   while (Date.now() < deadline) {
-    const match = /listening on (https?:\/\/[^\s"']+)/i.exec(proc.tail())
-    if (match) return match[1].replace(/[.,;]+$/, '')
+    const tail = proc.tail()
+    if (!url) {
+      const match = /listening on (https?:\/\/[^\s"']+)/i.exec(tail)
+      if (match) {
+        url = match[1].replace(/[.,;]+$/, '')
+        // Fork engines print the generated password right after the listen
+        // line; give stdout a beat to flush it before giving up on auth.
+        passwordDeadline = Date.now() + 1500
+      }
+    }
+    if (url) {
+      const password = ENGINE_PASSWORD_PATTERN.exec(tail)
+      if (password) return { url, password: password[1] }
+      if (Date.now() >= passwordDeadline) return { url, password: null }
+    }
     if (proc.child.exitCode !== null && proc.child.exitCode !== 0) {
       throw new Error('Engine exited before listening: ' + proc.tail().trim().slice(-400))
     }
@@ -1150,7 +1176,9 @@ export async function main(argv = process.argv.slice(2)) {
   }
 
   const proc = startEngine(opts)
-  const upstreamUrl = await waitEngineUrl(proc)
+  const engineInfo = await waitEngineUrl(proc)
+  const upstreamUrl = engineInfo.url
+  const upstreamAuth = engineBasicAuth(engineInfo.password)
   const caps = await refreshCapabilities(capabilities(root), root)
   if (caps.warpConnected) {
     const curl = curlBinary(root)
@@ -1435,7 +1463,7 @@ export async function main(argv = process.argv.slice(2)) {
       if (route) {
         handleEgress(req, res, route, parseBody(bodyBuffer)).catch((err) => sendJson(res, 500, { error: err.message }))
       } else {
-        proxyToEngine(req, res, upstreamUrl, bodyBuffer)
+        proxyToEngine(req, res, upstreamUrl, bodyBuffer, upstreamAuth)
       }
     })
   })
