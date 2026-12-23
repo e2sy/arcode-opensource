@@ -14,10 +14,12 @@
 import fs from 'node:fs'
 import fsp from 'node:fs/promises'
 import http from 'node:http'
+import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
+import { warpStatusConnected } from '../packaging/egress-bridge.mjs'
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const BRIDGE = path.join(repo, 'packaging', 'egress-bridge.mjs')
@@ -120,6 +122,94 @@ await fsp.writeFile(stub, [
   "}).listen(port, '127.0.0.1', () => console.log('stub listening on http://127.0.0.1:' + server.address().port))",
 ].join('\n').replace("http.createServer", "const server = http.createServer"), 'utf8')
 
+function freePort() {
+  return new Promise((resolve, reject) => {
+    const server = net.createServer()
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', () => {
+      const { port } = server.address()
+      server.close(() => resolve(port))
+    })
+  })
+}
+
+// A fake warp-cli plus a fake SOCKS5 WARP proxy let the rotation path run
+// without touching the host's real WARP install or the network.
+const warpPort = await freePort()
+const warpState = path.join(root, 'warp-state.json')
+const warpCalls = path.join(root, 'warp-calls.log')
+const warpIp = path.join(root, 'warp-ip.txt')
+await fsp.writeFile(warpState, JSON.stringify({ connected: false, protocol: 'MASQUE', identity: 0 }))
+await fsp.writeFile(warpIp, '203.0.113.10')
+const warpScript = path.join(root, 'fake-warp-cli.mjs')
+await fsp.writeFile(warpScript, [
+  "import fs from 'node:fs'",
+  `const stateFile = ${JSON.stringify(warpState)}`,
+  `const callsFile = ${JSON.stringify(warpCalls)}`,
+  `const ipFile = ${JSON.stringify(warpIp)}`,
+  `const proxyPort = ${warpPort}`,
+  "const args = process.argv.slice(2)",
+  "fs.appendFileSync(callsFile, args.join(' ') + '\\n')",
+  "const state = fs.existsSync(stateFile) ? JSON.parse(fs.readFileSync(stateFile, 'utf8')) : { connected: false, protocol: 'MASQUE', identity: 0 }",
+  "const save = () => fs.writeFileSync(stateFile, JSON.stringify(state))",
+  "const cmd = args.join(' ')",
+  "if (cmd === 'status') { console.log(state.connected ? 'Status update: Connected\\nNetwork: unstable' : 'Status update: Disconnected'); process.exit(0) }",
+  "if (cmd === 'settings') { console.log('Merged configuration:\\n\\t(consumer overrides)\\tMode: WarpProxy on port ' + proxyPort + '\\n\\t(consumer overrides)\\tWARP tunnel protocol: ' + state.protocol); process.exit(0) }",
+  "if (args[0] === 'tunnel' && args[1] === 'protocol' && args[2] === 'set') { state.protocol = args[3].toUpperCase(); save(); process.exit(0) }",
+  "if (cmd === 'connect') { state.connected = true; save(); process.exit(0) }",
+  "if (cmd === 'disconnect') { state.connected = false; save(); process.exit(0) }",
+  "if (cmd === 'registration new') { state.identity += 1; fs.writeFileSync(ipFile, '203.0.113.' + (10 + state.identity)); save(); process.exit(0) }",
+  "if (cmd === 'registration delete') { process.exit(0) }",
+  "if (args[0] === 'mode' || args[0] === 'proxy') { process.exit(0) }",
+  "process.exit(0)",
+].join('\n'), 'utf8')
+const warpLauncher = process.platform === 'win32'
+  ? path.join(root, 'fake-warp-cli.cmd')
+  : path.join(root, 'fake-warp-cli.sh')
+if (process.platform === 'win32') {
+  await fsp.writeFile(warpLauncher, `@echo off\r\n"${process.execPath}" "${warpScript}" %*\r\n`, 'utf8')
+} else {
+  await fsp.writeFile(warpLauncher, `#!/bin/sh\nexec "${process.execPath}" "${warpScript}" "$@"\n`, 'utf8')
+  await fsp.chmod(warpLauncher, 0o755)
+}
+
+const socksServer = net.createServer((socket) => {
+  let stage = 'greet'
+  let buf = Buffer.alloc(0)
+  socket.on('data', (chunk) => {
+    buf = Buffer.concat([buf, chunk])
+    for (;;) {
+      if (stage === 'greet') {
+        if (buf.length < 2 || buf.length < 2 + buf[1]) return
+        const methods = buf[1]
+        socket.write(Buffer.from([5, 0]))
+        buf = buf.subarray(2 + methods)
+        stage = 'request'
+      } else if (stage === 'request') {
+        if (buf.length < 5) return
+        const atyp = buf[3]
+        const addrLen = atyp === 1 ? 4 : atyp === 3 ? 1 + buf[4] : 16
+        const need = 4 + addrLen + 2
+        if (buf.length < need) return
+        socket.write(Buffer.from([5, 0, 0, 1, 0, 0, 0, 0, 0, 0]))
+        buf = buf.subarray(need)
+        stage = 'http'
+      } else if (stage === 'http') {
+        if (buf.indexOf('\r\n\r\n') < 0) return
+        const ip = fs.readFileSync(warpIp, 'utf8').trim()
+        const body = `ip=${ip}\nwarp=on\ncolo=TST\nloc=XX\n`
+        socket.end(`HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: ${Buffer.byteLength(body)}\r\nconnection: close\r\n\r\n${body}`)
+        stage = 'done'
+        return
+      } else {
+        return
+      }
+    }
+  })
+  socket.on('error', () => {})
+})
+await new Promise((resolve) => socksServer.listen(warpPort, '127.0.0.1', resolve))
+
 const stateFile = path.join(root, 'service.json')
 let bridgeChild = null
 let bridgeUrl = null
@@ -131,10 +221,21 @@ if (process.platform === 'win32') {
   await fsp.writeFile(engineLauncher, `@echo off\r\n"${process.execPath}" "${stub}" %*\r\n`, 'utf8')
 }
 
+await check('warp-cli status text is parsed in every shape', () => {
+  assert(warpStatusConnected('Status update: Connected'), 'modern Connected line not parsed')
+  assert(warpStatusConnected('Connected'), 'legacy Connected line not parsed')
+  assert(warpStatusConnected('{"status":"Connected"}'), 'JSON Connected status not parsed')
+  assert(!warpStatusConnected('Status update: Connecting'), 'Connecting treated as Connected')
+  assert(!warpStatusConnected('Status update: Disconnected'), 'Disconnected treated as Connected')
+  assert(!warpStatusConnected('Network: unstable'), 'unrelated text treated as Connected')
+  return 'Connected / Connecting / Disconnected'
+})
+
 await check('bridge starts in front of the stub engine', async () => {
   bridgeChild = spawn(process.execPath, [BRIDGE, '--engine', engineLauncher, '--state', stateFile], {
     windowsHide: true,
     stdio: ['ignore', 'pipe', 'pipe'],
+    env: { ...process.env, ARCODE_WARP_CLI: warpLauncher, ARCODE_WARP_PROXY_PORT: String(warpPort), ARCODE_TRACE_URL: 'http://warp.test/cdn-cgi/trace' },
   })
   const line = await waitForLine(bridgeChild, /listening on (http:\/\/[^\s]+)/)
   bridgeUrl = line.replace(/[.,;]+$/, '')
@@ -225,6 +326,29 @@ await check('fork prompt bodies are translated for the stock engine', async () =
   return 'retried with {prompt:{text,...}}'
 })
 
+await check('WARP rotation renews the registration instead of toggling protocol', async () => {
+  const rotate = async () => {
+    const response = await fetch(bridgeUrl + '/_arcodeapp/egress/rotate', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ method: 'cloudflare-warp' }),
+    })
+    assert(response.status === 200, `rotate status ${response.status}`)
+    return response.json()
+  }
+  const first = await rotate()
+  assert(first.ok === true, `first rotation failed: ${first.result?.detail}`)
+  const second = await rotate()
+  assert(second.ok === true, `second rotation failed: ${second.result?.detail}`)
+  assert(second.result.method === 'cloudflare-warp', `method ${second.result.method}`)
+  assert(second.result.fromIp && second.result.toIp, 'rotation did not report both IPs')
+  assert(second.result.fromIp !== second.result.toIp, `no hop: ${second.result.fromIp} -> ${second.result.toIp}`)
+  const calls = fs.readFileSync(warpCalls, 'utf8')
+  assert((calls.match(/registration new/g) ?? []).length >= 2, 'registration was not renewed')
+  assert(!/^disconnect$/m.test(calls), 'a working proxy was torn down')
+  return `${second.result.fromIp} -> ${second.result.toIp}`
+})
+
 await check('unknown egress route returns structured error, not HTML 404', async () => {
   const response = await fetch(bridgeUrl + '/_arcodeapp/egress/nonexistent', { method: 'POST' })
   assert(response.status === 404, `status ${response.status}`)
@@ -246,6 +370,7 @@ await check('stopping the bridge reaps the engine', async () => {
   return `pid ${pid} reaped`
 })
 
+await new Promise((resolve) => socksServer.close(resolve))
 await fsp.rm(root, { recursive: true, force: true }).catch(() => undefined)
 
 const failed = results.filter((r) => !r.ok)
