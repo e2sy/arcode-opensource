@@ -1,4 +1,4 @@
-# Architecture
+﻿# Architecture
 
 Arcode is a Windows x64 desktop application delivered as a portable directory.
 The folder is self-contained: there is no installer-only payload and no
@@ -8,25 +8,25 @@ network dependency for startup.
 
 ```
 app/
-├─ arcode.exe                  .NET Win32 launcher (18 KB)
-├─ electron/electron.exe       Electron 44.9.1 runtime (Chromium)
-│   ├─ desktop-pkg/            Electron app root (package.json -> out/main/index.js)
-│   │   ├─ out/main/           Main process bundle + code-split chunks
-│   │   ├─ out/preload/        contextBridge preload (index.cjs)
-│   │   ├─ out/renderer/       SPA: index.html, main-*.js, CSS, fonts, wasm
-│   │   ├─ resources/          opencode-cli.exe engine + integrity hash + icons
-│   │   └─ node_modules/       Runtime npm dependencies (node-pty, ffi-rs, ...)
-│   ├─ deps/                   Offline helpers: Tor, WireProxy, curl-impersonate
-│   ├─ freebuff/               Auxiliary engine: freebuff.exe, rg.exe, tree-sitter.wasm
-│   └─ shortcuts/              Legacy shortcut compatibility shim
-└─ VERSION                     Application version string
+â”œâ”€ arcode.exe                  native Win32 launcher (24 KB)
+â”œâ”€ electron/electron.exe       Electron 44.9.1 runtime (Chromium)
+â”‚   â”œâ”€ desktop-pkg/            Electron app root (package.json -> out/main/index.js)
+â”‚   â”‚   â”œâ”€ out/main/           Main process bundle + code-split chunks
+â”‚   â”‚   â”œâ”€ out/preload/        contextBridge preload (index.cjs)
+â”‚   â”‚   â”œâ”€ out/renderer/       SPA: index.html, main-*.js, CSS, fonts, wasm
+â”‚   â”‚   â”œâ”€ resources/          opencode-cli.exe engine + integrity hash + icons
+â”‚   â”‚   â””â”€ node_modules/       Runtime npm dependencies (node-pty, ffi-rs, ...)
+â”‚   â”œâ”€ deps/                   Offline helpers: Tor, WireProxy, curl-impersonate
+â”‚   â”œâ”€ freebuff/               Auxiliary engine: freebuff.exe, rg.exe, tree-sitter.wasm
+â”‚   â””â”€ shortcuts/              Legacy shortcut compatibility shim
+â””â”€ VERSION                     Application version string
 ```
 
-### 1. Launcher — `arcode.exe`
+### 1. Launcher â€” `arcode.exe`
 
-A small .NET single-file shim (`Arcode.exe.Launcher`). It resolves its own
-directory, verifies the Electron layout exists, sets `ELECTRON_RUN_AS_NODE` /
-renderer environment variables as needed, and starts:
+A small native Win32 C launcher (`launcher/windows/arcode.c`, built by
+`scripts/build-launcher.ps1`). It resolves its own directory, verifies the
+Electron layout exists, clears `ELECTRON_RUN_AS_NODE`, and starts:
 
 ```
 electron\electron.exe desktop-pkg
@@ -34,14 +34,14 @@ electron\electron.exe desktop-pkg
 
 It is deliberately dumb: no update logic, no network access, no license checks.
 
-### 2. Electron runtime — `electron/`
+### 2. Electron runtime â€” `electron/`
 
 Stock Electron 44.9.1 (Chromium) binaries: `electron.exe`, `ffmpeg.dll`,
 `icudtl.dat`, `resources.pak`, `v8_context_snapshot.bin`, Vulkan/SwiftShader
 DLLs and locale packs. `app/electron/LICENSE` and
 `app/electron/LICENSES.chromium.html` carry the upstream license texts.
 
-### 3. Electron app — `desktop-pkg/`
+### 3. Electron app â€” `desktop-pkg/`
 
 `package.json` declares `"main": "./out/main/index.js"` and `"type": "module"`.
 The bundle is a Rolldown output, split into:
@@ -52,18 +52,18 @@ The bundle is a Rolldown output, split into:
 - **Preload** (`out/preload/index.cjs`): a minimal `contextBridge` surface under
   `window.electron` (`windowID`, storage snapshot, theme helpers, update
   callbacks, app metadata). It replaces Node integration in the renderer.
-- **Renderer** (`out/renderer/`): a single-page application (`index.html` →
+- **Renderer** (`out/renderer/`): a single-page application (`index.html` â†’
   `assets/main-*.js`) with bundled fonts, audio cues, WebAssembly document
   preview engines (`docx`, `pptx`, `xlsx`) and code-splitting chunks.
 
-### 4. Engine — `resources/opencode-cli.exe`
+### 4. Engine â€” `resources/opencode-cli.exe`
 
 The heavy lifting (agent runtime, tool execution, session state) lives in the
 bundled OpenCode CLI binary, rebranded for Arcode. The desktop shell discovers
 it via `resources/opencode-cli.version` and validates it against
 `opencode-cli.exe.hash` (SHA-256).
 
-### Egress bridge host — `resources/bridge-app/`
+### Egress bridge host â€” `resources/bridge-app/`
 
 `resources/egress-bridge.mjs` answers the `/_arcodeapp/egress*` and
 `/_olliecode/egress*` routes the renderer's Usage Shield calls, proxies every
@@ -75,14 +75,14 @@ application instead, recursing into a process explosion. The bridge holds a
 `bridge.json` lock per state file, so a second start adopts the running
 instance instead of spawning another engine.
 
-### 5. Offline helpers — `deps/`
+### 5. Offline helpers â€” `deps/`
 
-- `deps/tor` — Tor client plus GeoIP database.
-- `deps/wireproxy` — userspace WireGuard proxy.
-- `deps/impersonate/curl-impersonate.exe` — TLS-fingerprint-preserving HTTP
+- `deps/tor` â€” Tor client plus GeoIP database.
+- `deps/wireproxy` â€” userspace WireGuard proxy.
+- `deps/impersonate/curl-impersonate.exe` â€” TLS-fingerprint-preserving HTTP
   client used by certain tool integrations.
 
-### 6. Auxiliary engine — `freebuff/`
+### 6. Auxiliary engine â€” `freebuff/`
 
 `freebuff.exe` (OpenCode-derived binary), `rg.exe` (ripgrep) and
 `tree-sitter.wasm` for fast code search and parsing.
@@ -91,10 +91,10 @@ instance instead of spawning another engine.
 
 The licensed build replaced parts of `out/main/index.js` with a gate:
 
-1. `Wt()` ran on `app.whenReady()` — checked a cached license token, opened an
+1. `Wt()` ran on `app.whenReady()` â€” checked a cached license token, opened an
    activation window, or quit the app.
 2. `sn()` registered license IPC handlers that the renderer settings page
-   called (`arcode:license-status`, `arcode:license-manage-open`, …).
+   called (`arcode:license-status`, `arcode:license-manage-open`, â€¦).
 3. A 24-hour trial and server activation flow talked to an Ed25519-signed
    license API.
 
@@ -132,7 +132,7 @@ Differences from Windows:
 
 | Area | Windows | Linux |
 | --- | --- | --- |
-| Launcher | `arcode.exe` (.NET shim) | `arcode` (`/bin/sh`) |
+| Launcher | `arcode.exe` (native C) | `arcode` (`/bin/sh`) |
 | Engine name | `opencode-cli.exe` | `opencode-cli` |
 | Sandbox | OS-managed | setuid `chrome-sandbox` or user namespaces, else `--no-sandbox` |
 | Window | frameless, rounded corners | native decorations; transparency off |

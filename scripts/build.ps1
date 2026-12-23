@@ -2,15 +2,18 @@
 <#
 .SYNOPSIS
     Stages src/desktop into app/desktop-pkg, applies the open-source patch,
-    verifies the tree, builds the installer and packages the portable archive.
+    refreshes the launcher and default app, verifies the tree, builds the
+    installer and packages the portable archive.
 
 .DESCRIPTION
     Order of operations:
       1. robocopy src\desktop -> app\desktop-pkg (keeps node_modules and opencode-cli.exe)
       2. node scripts\apply-opensource-patch.mjs app   (idempotent)
-      3. scripts\verify.ps1
-      4. ISCC installer\arcode-opensource.iss          (unless -SkipInstaller)
-      5. scripts\package-release.ps1                   (unless -SkipArchive)
+      3. node scripts\make-default-app.mjs --tree app  (Arcode default app, early app-path support)
+      4. scripts\build-launcher.ps1                    (native app\arcode.exe)
+      5. scripts/verify.ps1
+      6. ISCC installer\arcode-opensource.iss          (unless -SkipInstaller)
+      7. scripts\package-release.ps1                   (unless -SkipArchive)
 #>
 [CmdletBinding()]
 param(
@@ -35,20 +38,28 @@ $node   = (Get-Command node -ErrorAction Stop).Source
 if (-not (Test-Path $src))  { throw "source tree missing: $src" }
 if (-not (Test-Path $appPkg)) { throw "runtime app tree missing: $appPkg" }
 
-Write-Host '[1/5] Staging src/desktop -> app/desktop-pkg'
+Write-Host '[1/7] Staging src/desktop -> app/desktop-pkg'
 & robocopy $src $appPkg /E /XD node_modules /XF opencode-cli.exe /NFL /NDL /NJH /NJS /NP /R:1 /W:1 | Out-Null
 if ($LASTEXITCODE -ge 8) { throw "robocopy failed with exit code $LASTEXITCODE" }
 
-Write-Host '[2/5] Applying open-source patch'
+Write-Host '[2/7] Applying open-source patch'
 & $node (Join-Path $scriptDir 'apply-opensource-patch.mjs') (Join-Path $Root 'app')
 if ($LASTEXITCODE -ne 0) { throw 'open-source patch failed' }
 
-Write-Host '[3/5] Verifying tree'
+Write-Host '[3/7] Installing Arcode default app'
+& $node (Join-Path $scriptDir 'make-default-app.mjs') --tree (Join-Path $Root 'app')
+if ($LASTEXITCODE -ne 0) { throw 'default app build failed' }
+
+Write-Host '[4/7] Building launcher'
+& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $scriptDir 'build-launcher.ps1') -Root $Root
+if ($LASTEXITCODE -ne 0) { throw 'launcher build failed' }
+
+Write-Host '[5/7] Verifying tree'
 & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $scriptDir 'verify.ps1') -Root $Root
 if ($LASTEXITCODE -ne 0) { throw 'verification failed' }
 
 if (-not $SkipInstaller) {
-    Write-Host '[4/5] Building installer'
+    Write-Host '[6/7] Building installer'
     $iscc = $null
     $cmd = Get-Command ISCC.exe -ErrorAction SilentlyContinue
     if ($cmd) { $iscc = $cmd.Source }
@@ -60,15 +71,15 @@ if (-not $SkipInstaller) {
     & $iscc (Join-Path $Root 'installer\arcode-opensource.iss')
     if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
 } else {
-    Write-Host '[4/5] Skipping installer'
+    Write-Host '[6/7] Skipping installer'
 }
 
 if (-not $SkipArchive) {
-    Write-Host '[5/5] Packaging portable archive'
+    Write-Host '[7/7] Packaging portable archive'
     & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $scriptDir 'package-release.ps1') -Root $Root
     if ($LASTEXITCODE -ne 0) { throw 'archive failed' }
 } else {
-    Write-Host '[5/5] Skipping archive'
+    Write-Host '[7/7] Skipping archive'
 }
 
 Write-Host 'BUILD: DONE'

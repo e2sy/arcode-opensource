@@ -185,16 +185,20 @@ install -m 755 -- "$repo/launcher/linux/arcode" "$out/arcode"
 printf '%s\n' "$app_version" > "$out/VERSION"
 printf '  launcher: %s\n' "$out/arcode"
 
-# --- 5. open-source patch ----------------------------------------------------
-step 5/6 'Applying open-source patch'
+# --- 5. Arcode default app ---------------------------------------------------
+step 5/7 'Installing Arcode default app'
+node scripts/make-default-app.mjs --tree "$out"
+
+# --- 6. open-source patch ----------------------------------------------------
+step 6/7 'Applying open-source patch'
 if [ "$skip_patch" -eq 1 ]; then
     printf '  skipped (--skip-patch)\n'
 else
     node scripts/apply-opensource-patch.mjs "$out"
 fi
 
-# --- 6. verify ---------------------------------------------------------------
-step 6/6 'Verifying tree'
+# --- 7. verify ---------------------------------------------------------------
+step 7/7 'Verifying tree'
 if [ "$skip_verify" -eq 1 ]; then
     printf '  skipped (--skip-verify)\n'
 else

@@ -1,9 +1,23 @@
-# Changelog
+﻿# Changelog
 
 All notable changes to Arcode are documented here. Versions follow the
 application's own version scheme (see `app/VERSION`).
 
 ## [Unreleased]
+
+### Fixed
+
+- **Windows launch fork storm (electron.exe <-> arcode.exe).** Electron 44 no
+  longer resolves a positional app path through its default app, so the custom
+  `resources/default_app.asar` fell through to the launcher and looped.
+  - `packaging/default-app/index.js` now keeps the stock Electron CLI contract
+    (positional app path, `--app=`, `--version`, `--abi`, `--require`,
+    `--interactive`, HTML/URL targets) and only hands off to the tree launcher
+    when Electron is started with no app target.
+  - `scripts/make-default-app.mjs --tree <app>` rebuilds the asar; wired into
+    both `scripts/build.ps1` and `scripts/build-linux.sh`.
+  - `launcher/windows/arcode.c` + `scripts/build-launcher.ps1` rebuild the
+    Windows launcher as a native C binary with icon/version resources.
 
 ### Added
 
@@ -28,10 +42,10 @@ application's own version scheme (see `app/VERSION`).
 - `scripts/apply-opensource-patch.mjs` flags: `--check` (exit 1 when the
   bundle still needs patching), `--dry-run` (print planned change set and
   resulting SHA-256), `--json` (machine-readable output).
-- `scripts/check-repo.mjs` — repository health checks: required files, local
+- `scripts/check-repo.mjs` â€” repository health checks: required files, local
   markdown links, npm script wiring, forbidden secret material, 100 MB file
   limit, source bundle gate state, placeholder markers.
-- `scripts/inventory.mjs` — file counts, sizes by area/extension, largest files.
+- `scripts/inventory.mjs` â€” file counts, sizes by area/extension, largest files.
 - Docs: `docs/FAQ.md`, `docs/SOURCE-MAP.md`, `docs/SECURITY-MODEL.md`,
   `docs/TROUBLESHOOTING.md`.
 - `CONTRIBUTORS.md`, `CITATION.cff`, issue templates, pull request template.
@@ -88,7 +102,7 @@ application's own version scheme (see `app/VERSION`).
   base URL to its origin and retries the alternate prefix on an empty 404;
   verifiers check the fallback and still reject stale ollie-prefix calls.
 
-## [2027.2.21.21-v2-beta] — 2026-12-21
+## [2027.2.21.21-v2-beta] â€” 2026-12-21
 
 Open-source release.
 
@@ -97,9 +111,9 @@ Open-source release.
 - Machine-locked license gate at startup. The app no longer reads a license
   cache, checks a token, binds to a hardware id, or shows an activation dialog.
 - License server calls (`/api/activate`, `/api/trial`, `/api/validate`) from
-  the application bundle — the code paths that referenced them are unreachable.
+  the application bundle â€” the code paths that referenced them are unreachable.
 - License IPC handler registration (`license-status`, `license-activate`,
-  `license-trial`, `license-manage-open`, `license-full-key`, …).
+  `license-trial`, `license-manage-open`, `license-full-key`, â€¦).
 - Build-time obfuscation for the public bundle; the readable main bundle is
   the source of truth.
 - Private signing keys, license-server test data, and self-signed test TLS
