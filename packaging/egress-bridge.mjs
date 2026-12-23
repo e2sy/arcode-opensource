@@ -1019,6 +1019,58 @@ function parseBody(buffer) {
   }
 }
 
+// The renderer sends the fork prompt body ({text, files, agents, skills,
+// metadata, delivery, resume}) to /api/session/:id/prompt. The stock engine
+// serves the same route but expects {id?, prompt: {text, files?, agents?},
+// delivery?, resume?} and answers 400 Missing key ["prompt"] otherwise.
+// Send the original body first (fork engines accept it) and retry with the
+// translated body only when the engine rejects it for the missing prompt key.
+function translatePromptBody(buffer) {
+  let parsed
+  try {
+    parsed = JSON.parse(buffer.toString('utf8'))
+  } catch {
+    return null
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
+  if (parsed.prompt !== undefined || typeof parsed.text !== 'string') return null
+
+  const prompt = { text: parsed.text }
+  if (Array.isArray(parsed.files) && parsed.files.length > 0) {
+    prompt.files = parsed.files
+      .map((file) => {
+        const item = { uri: file?.uri ?? file?.url ?? file?.path ?? '' }
+        const name = file?.name ?? file?.filename
+        if (name) item.name = name
+        if (file?.description) item.description = file.description
+        const source = file?.source
+        if (source && typeof source.text === 'string' && Number.isFinite(source.start) && Number.isFinite(source.end)) {
+          item.source = { start: source.start, end: source.end, text: source.text }
+        }
+        return item
+      })
+      .filter((file) => file.uri)
+  }
+  if (Array.isArray(parsed.agents) && parsed.agents.length > 0) {
+    prompt.agents = parsed.agents
+      .map((agent) => {
+        const item = { name: agent?.name ?? '' }
+        const source = agent?.source
+        if (source && typeof source.text === 'string' && Number.isFinite(source.start) && Number.isFinite(source.end)) {
+          item.source = { start: source.start, end: source.end, text: source.text }
+        }
+        return item
+      })
+      .filter((agent) => agent.name)
+  }
+
+  const translated = { prompt }
+  if (typeof parsed.id === 'string') translated.id = parsed.id
+  if (parsed.delivery) translated.delivery = parsed.delivery
+  if (typeof parsed.resume === 'boolean') translated.resume = parsed.resume
+  return Buffer.from(JSON.stringify(translated), 'utf8')
+}
+
 function proxyToEngine(req, res, upstreamUrl, body, authHeader) {
   const target = new URL(req.url, upstreamUrl)
   const headers = { ...req.headers }
@@ -1034,6 +1086,51 @@ function proxyToEngine(req, res, upstreamUrl, body, authHeader) {
       headers,
     },
     (upstream) => {
+      const promptTarget = req.method === 'POST' && /^\/api\/session\/[^/]+\/prompt$/.test(target.pathname)
+      if (promptTarget && upstream.statusCode === 400) {
+        const chunks = []
+        let size = 0
+        upstream.on('data', (chunk) => {
+          size += chunk.length
+          if (size <= MAX_COMPAT_BYTES) chunks.push(chunk)
+        })
+        upstream.on('end', () => {
+          const raw = Buffer.concat(chunks)
+          let parsed = null
+          try {
+            parsed = JSON.parse(raw.toString('utf8'))
+          } catch {}
+          const message = String(parsed?.message ?? '')
+          const translated = /missing key/i.test(message) && /prompt/i.test(message) ? translatePromptBody(body) : null
+          if (!translated) {
+            res.writeHead(upstream.statusCode, upstream.headers)
+            res.end(raw)
+            return
+          }
+          const retryHeaders = { ...headers, 'content-length': String(translated.length) }
+          delete retryHeaders['transfer-encoding']
+          const retry = http.request(
+            {
+              hostname: target.hostname,
+              port: target.port,
+              path: target.pathname + target.search,
+              method: req.method,
+              headers: retryHeaders,
+            },
+            (second) => {
+              res.writeHead(second.statusCode ?? 502, second.headers)
+              second.pipe(res)
+            },
+          )
+          retry.once('error', (err) => {
+            if (!res.headersSent) sendJson(res, 502, { error: `Engine unreachable: ${err.message}` })
+            else res.end()
+          })
+          retry.write(translated)
+          retry.end()
+        })
+        return
+      }
       const compatTarget = target.pathname.startsWith('/api/') || target.pathname.startsWith('/auth/')
       if (compatTarget && isHtmlResponse(upstream)) {
         // Stock engine SPA fallback: answer with compat JSON instead of
