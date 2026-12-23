@@ -275,7 +275,10 @@ async function ensureOnce(options = {}) {
   if (bridge && !options.command?.includes('--no-bridge')) {
     // The bridge owns the advertised URL and spawns the engine behind it.
     // service.json's pid is the bridge host, so stop() takes the engine with it.
-    const bridgeApp = findBridgeApp(bridge)
+    // The Electron host app can only be booted by Electron itself: under plain
+    // Node (tests, CLI) process.execPath is not Electron and importing the
+    // `electron` module fails, so run the bridge script directly instead.
+    const bridgeApp = process.versions.electron ? findBridgeApp(bridge) : undefined
     launchBinary = process.execPath
     launchArgs = bridgeApp
       ? [bridgeApp, '--engine', binary, '--state', file]

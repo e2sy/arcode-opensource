@@ -103,6 +103,8 @@ await fsp.writeFile(stub, [
   "http.createServer((req, res) => {",
   "  if (req.url === '/api/ping') { res.writeHead(200, {'content-type':'text/plain'}); res.end('pong'); return }",
   "  if (req.url === '/api/stream') { res.writeHead(200, {'content-type':'text/event-stream'}); res.write('data: ok\\n\\n'); res.end(); return }",
+  "  if (req.url.startsWith('/api/')) { res.writeHead(200, {'content-type':'text/html; charset=utf-8'}); res.end('<!doctype html><html><body>spa</body></html>'); return }",
+  "  if (req.url.startsWith('/vcs')) { res.writeHead(200, {'content-type':'application/json'}); res.end(JSON.stringify({branch:'main',default_branch:'master'})); return }",
   "  res.writeHead(200, {'content-type':'application/json'}); res.end(JSON.stringify({engine:true,url:req.url}))",
   "}).listen(port, '127.0.0.1', () => console.log('stub listening on http://127.0.0.1:' + server.address().port))",
 ].join('\n').replace("http.createServer", "const server = http.createServer"), 'utf8')
@@ -159,6 +161,33 @@ await check('engine requests and SSE streams are proxied', async () => {
   const stream = await fetch(bridgeUrl + '/api/stream')
   assert(stream.status === 200 && (await stream.text()).includes('data: ok'), 'proxy SSE failed')
   return 'HTTP + SSE proxied'
+})
+
+await check('stock HTML fallbacks on fork-only /api routes become JSON', async () => {
+  const inbox = await fetch(bridgeUrl + '/api/session/ses_test/inbox')
+  assert(inbox.status === 200, `inbox status ${inbox.status}`)
+  assert((inbox.headers.get('content-type') ?? '').includes('application/json'), `inbox content-type ${inbox.headers.get('content-type')}`)
+  const inboxBody = await inbox.json()
+  assert(Array.isArray(inboxBody.data) && inboxBody.data.length === 0, 'inbox data not an empty array')
+
+  const vcs = await fetch(bridgeUrl + '/api/vcs?location[directory]=' + encodeURIComponent(root))
+  assert(vcs.status === 200, `vcs status ${vcs.status}`)
+  assert((vcs.headers.get('content-type') ?? '').includes('application/json'), `vcs content-type ${vcs.headers.get('content-type')}`)
+  const vcsBody = await vcs.json()
+  assert(vcsBody.location?.directory === root, 'vcs location missing')
+  assert(vcsBody.data?.branch?.current === 'main' && vcsBody.data?.branch?.default === 'master', 'vcs branch not translated')
+
+  const missing = await fetch(bridgeUrl + '/api/not-a-real-route')
+  assert(missing.status === 404, `missing route status ${missing.status}`)
+  assert((missing.headers.get('content-type') ?? '').includes('application/json'), 'missing route is not JSON')
+  const missingBody = await missing.json()
+  assert(typeof missingBody.message === 'string', 'missing route message missing')
+
+  const stats = await fetch(bridgeUrl + '/api/experimental/session/stats')
+  assert(stats.status === 200, `stats status ${stats.status}`)
+  const statsBody = await stats.json()
+  assert(statsBody.data && typeof statsBody.data.sessions === 'number', 'stats shape wrong')
+  return 'HTML fallbacks answered with JSON'
 })
 
 await check('unknown egress route returns structured error, not HTML 404', async () => {

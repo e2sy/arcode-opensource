@@ -11,10 +11,12 @@
 // engine child.
 import { app } from 'electron'
 import path from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
-const bridge = path.resolve(here, '..', 'egress-bridge.mjs')
+// Dynamic import() on Windows rejects bare drive-letter paths with
+// ERR_UNSUPPORTED_ESM_URL_SCHEME; always hand the loader a file:// URL.
+const bridge = pathToFileURL(path.resolve(here, '..', 'egress-bridge.mjs')).href
 
 // Single instance of the bridge host; the bridge itself also locks per state
 // file, so a second host exits instead of spawning another engine.

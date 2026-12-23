@@ -724,9 +724,274 @@ function sendJson(res, status, body) {
     'cache-control': 'no-store',
     'access-control-allow-origin': '*',
     'access-control-allow-headers': '*',
-    'access-control-allow-methods': 'GET, POST, OPTIONS',
+    'access-control-allow-methods': 'GET, POST, PATCH, PUT, DELETE, OPTIONS',
   })
   res.end(payload)
+}
+
+// --- stock-engine route compatibility -------------------------------------
+//
+// The stock npm engine (1.19.x) answers unknown /api/* paths with a 200
+// text/html SPA shell. The renderer SDK only accepts JSON and throws
+// UnsupportedContentType, which leaves the window stuck at startup. The
+// routes below exist only in the fork engine; answer them with the fork's
+// JSON shape, translating from the stock bare routes where one exists
+// (/vcs, /vcs/status, /mcp, /project) or returning empty defaults where the
+// stock engine has no equivalent. Only invoked when upstream answers HTML.
+
+const MAX_COMPAT_BYTES = 2 * 1024 * 1024
+
+function isHtmlResponse(upstream) {
+  const type = String(upstream.headers['content-type'] ?? '').toLowerCase()
+  return type.includes('text/html')
+}
+
+function compatDirectory(url) {
+  const raw =
+    url.searchParams.get('location[directory]') ??
+    url.searchParams.get('directory') ??
+    url.searchParams.get('location')
+  return raw || process.cwd()
+}
+
+function queryEngineJson(upstreamUrl, pathname, params) {
+  return new Promise((resolve) => {
+    let target
+    try {
+      target = new URL(pathname, upstreamUrl)
+    } catch {
+      resolve(null)
+      return
+    }
+    for (const [key, value] of Object.entries(params ?? {})) {
+      if (value !== undefined && value !== null && value !== '') target.searchParams.set(key, String(value))
+    }
+    const probe = http.request(
+      {
+        hostname: target.hostname,
+        port: target.port,
+        path: target.pathname + target.search,
+        method: 'GET',
+        headers: { accept: 'application/json' },
+      },
+      (res) => {
+        const chunks = []
+        let size = 0
+        res.on('data', (chunk) => {
+          size += chunk.length
+          if (size <= MAX_COMPAT_BYTES) chunks.push(chunk)
+        })
+        res.on('end', () => {
+          const type = String(res.headers['content-type'] ?? '').toLowerCase()
+          if (res.statusCode !== 200 || !type.includes('json')) {
+            resolve(null)
+            return
+          }
+          try {
+            resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')))
+          } catch {
+            resolve(null)
+          }
+        })
+      },
+    )
+    probe.once('error', () => resolve(null))
+    probe.setTimeout(8000, () => {
+      probe.destroy()
+      resolve(null)
+    })
+    probe.end()
+  })
+}
+
+async function compatApiResponse(method, url, upstreamUrl) {
+  const pathname = url.pathname
+  const verb = method.toUpperCase()
+  const directory = compatDirectory(url)
+  const location = { directory }
+  const located = (data) => ({ location, data })
+
+  if (verb === 'GET' || verb === 'HEAD') {
+    if (/^\/api\/session\/[^/]+\/inbox$/.test(pathname)) return { status: 200, body: { data: [] } }
+    if (/^\/api\/session\/[^/]+\/form$/.test(pathname)) return { status: 200, body: { data: [] } }
+    if (/^\/api\/session\/[^/]+\/diff$/.test(pathname)) return { status: 200, body: { data: [] } }
+    if (pathname === '/api/form') return { status: 200, body: located([]) }
+    if (pathname === '/api/config/shell') return { status: 200, body: [] }
+    if (pathname === '/api/config') {
+      return { status: 200, body: [{ type: 'directory', path: path.join(os.homedir(), '.config', 'opencode') }] }
+    }
+    if (pathname === '/api/vcs') {
+      const info = await queryEngineJson(upstreamUrl, '/vcs', { directory })
+      const branch = {}
+      if (info && typeof info === 'object') {
+        if (typeof info.branch === 'string') branch.current = info.branch
+        if (typeof info.default_branch === 'string') branch.default = info.default_branch
+      }
+      return { status: 200, body: located({ branch }) }
+    }
+    if (pathname === '/api/vcs/base') return { status: 200, body: located(null) }
+    if (pathname === '/api/vcs/branch') return { status: 200, body: located([]) }
+    if (pathname === '/api/vcs/diff') {
+      const mode = url.searchParams.get('mode') === 'branch' ? 'branch' : 'git'
+      const files = await queryEngineJson(upstreamUrl, '/vcs/diff', { directory, mode })
+      const data = Array.isArray(files)
+        ? files.map((item) => ({
+            file: item?.file ?? item?.path ?? '',
+            patch: item?.patch ?? '',
+            additions: item?.additions ?? 0,
+            deletions: item?.deletions ?? 0,
+          }))
+        : []
+      return { status: 200, body: located(data) }
+    }
+    if (pathname === '/api/vcs/status') {
+      const files = await queryEngineJson(upstreamUrl, '/vcs/status', { directory })
+      const data = Array.isArray(files)
+        ? files.map((item) => ({
+            file: item?.file ?? item?.path ?? '',
+            additions: item?.additions ?? 0,
+            deletions: item?.deletions ?? 0,
+            status: item?.status ?? 'modified',
+          }))
+        : []
+      return { status: 200, body: located(data) }
+    }
+    if (pathname === '/api/mcp') {
+      const statuses = await queryEngineJson(upstreamUrl, '/mcp', { directory })
+      const data = []
+      if (statuses && typeof statuses === 'object') {
+        for (const [name, value] of Object.entries(statuses)) {
+          const raw = value && typeof value === 'object' ? value : {}
+          const state = raw.status && typeof raw.status === 'object' ? raw.status : { status: raw.status ?? 'disconnected' }
+          data.push({ ...raw, name: raw.name ?? name, status: state })
+        }
+      }
+      return { status: 200, body: located(data) }
+    }
+    if (pathname === '/api/mcp/resource') return { status: 200, body: located({ resources: [], templates: [] }) }
+    if (pathname === '/api/shell') return { status: 200, body: located([]) }
+    if (pathname === '/api/info') {
+      return {
+        status: 200,
+        body: {
+          version: 'stock',
+          pid: process.pid,
+          hostname: os.hostname(),
+          urls: [upstreamUrl],
+          paths: { tmp: os.tmpdir() },
+          capabilities: { persistentPty: false },
+        },
+      }
+    }
+    if (pathname === '/api/experimental/usage/limits') return { status: 200, body: located(null) }
+    if (pathname === '/api/plugin') return { status: 200, body: located([]) }
+    if (pathname === '/api/plugin/gui') {
+      const pluginID = url.searchParams.get('id') ?? ''
+      return {
+        status: 404,
+        body: { _tag: 'PluginNotFoundError', pluginID, message: `No active plugin with a ./gui-experimental bundle: ${pluginID}` },
+      }
+    }
+    if (pathname === '/api/credential') return { status: 200, body: { data: [] } }
+    if (pathname === '/api/debug/location') return { status: 200, body: [{ directory }] }
+    if (pathname === '/api/model/default') {
+      return { status: 404, body: { _tag: 'NotFoundError', message: 'No default model on this engine' } }
+    }
+    if (pathname === '/api/websearch/provider') {
+      return {
+        status: 200,
+        body: located([
+          { id: 'exa', name: 'Exa' },
+          { id: 'firecrawl', name: 'Firecrawl' },
+          { id: 'parallel', name: 'Parallel' },
+          { id: 'tavily', name: 'Tavily' },
+          { id: 'tinyfish', name: 'TinyFish' },
+        ]),
+      }
+    }
+    if (pathname === '/api/project') {
+      const projects = await queryEngineJson(upstreamUrl, '/project', { directory })
+      const data = Array.isArray(projects)
+        ? projects.map((project) => ({
+            id: project?.id ?? '',
+            canonical: project?.canonical ?? project?.worktree ?? '',
+            ...(project?.vcs ? { vcs: project.vcs } : {}),
+            worktree: project?.worktree ?? project?.canonical ?? '',
+            sandboxes: Array.isArray(project?.sandboxes) ? project.sandboxes : [],
+            time: {
+              created: project?.time?.created ?? 0,
+              updated: project?.time?.updated ?? project?.time?.created ?? Date.now(),
+              active: project?.time?.active ?? project?.time?.updated ?? project?.time?.created ?? Date.now(),
+              ...(project?.time?.archived !== undefined ? { archived: project.time.archived } : {}),
+            },
+          }))
+        : []
+      return { status: 200, body: data }
+    }
+    if (pathname === '/api/experimental/session/stats') {
+      const now = Date.now()
+      return {
+        status: 200,
+        body: {
+          data: {
+            range: { from: now, to: now },
+            sessions: 0,
+            subagents: 0,
+            prompts: 0,
+            steps: 0,
+            tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+            cost: 0,
+            tools: { mode: 'summary', totals: { calls: 0, succeeded: 0, failed: 0, unfinished: 0 } },
+            activeDays: 0,
+            streak: 0,
+            activity: [],
+            models: [],
+          },
+        },
+      }
+    }
+    if (pathname === '/api/experimental/artifacts') return { status: 200, body: located([]) }
+    if (pathname === '/api/experimental/artifacts/providers') {
+      return { status: 200, body: located([{ id: 'local', name: 'Local', capabilities: ['static'], default: true }]) }
+    }
+    if (pathname === '/api/experimental/automation') return { status: 200, body: { data: [] } }
+    if (pathname === '/api/experimental/job') return { status: 200, body: { data: [] } }
+    if (pathname === '/api/experimental/machine') {
+      return { status: 403, body: { _tag: 'ForbiddenError', message: 'Machines are disabled; enable experimental.machines' } }
+    }
+    if (pathname === '/api/worktree') return { status: 200, body: located([]) }
+    if (pathname === '/api/experimental/voice/models') return { status: 200, body: located([]) }
+
+    const agentMatch = /^\/api\/agent\/([^/]+)$/.exec(pathname)
+    if (agentMatch) {
+      const agentID = decodeURIComponent(agentMatch[1])
+      const agents = await queryEngineJson(upstreamUrl, '/api/agent', { directory })
+      const list = Array.isArray(agents?.data) ? agents.data : []
+      const found = list.find((agent) => agent?.id === agentID || agent?.name === agentID)
+      if (found) return { status: 200, body: located(found) }
+      return { status: 404, body: { _tag: 'AgentNotFoundError', agentID, message: `Agent not found: ${agentID}` } }
+    }
+  }
+
+  if (verb === 'DELETE') return { status: 204, body: null }
+  return {
+    status: 404,
+    body: { _tag: 'NotFoundError', message: `Route not implemented by this engine: ${verb} ${pathname}` },
+  }
+}
+
+function respondCompat(res, result) {
+  if (result.status === 204 || result.body === null || result.body === undefined) {
+    res.writeHead(result.status, {
+      'cache-control': 'no-store',
+      'access-control-allow-origin': '*',
+      'access-control-allow-headers': '*',
+      'access-control-allow-methods': 'GET, POST, PATCH, PUT, DELETE, OPTIONS',
+    })
+    res.end()
+    return
+  }
+  sendJson(res, result.status, result.body)
 }
 
 function parseBody(buffer) {
@@ -753,6 +1018,19 @@ function proxyToEngine(req, res, upstreamUrl, body) {
       headers,
     },
     (upstream) => {
+      const compatTarget = target.pathname.startsWith('/api/') || target.pathname.startsWith('/auth/')
+      if (compatTarget && isHtmlResponse(upstream)) {
+        // Stock engine SPA fallback: answer with compat JSON instead of
+        // letting the renderer throw UnsupportedContentType: text/html.
+        upstream.resume()
+        compatApiResponse(req.method ?? 'GET', target, upstreamUrl)
+          .then((result) => respondCompat(res, result))
+          .catch((err) => {
+            if (!res.headersSent) sendJson(res, 500, { error: `Route compat failed: ${err.message}` })
+            else res.end()
+          })
+        return
+      }
       res.writeHead(upstream.statusCode ?? 502, upstream.headers)
       upstream.pipe(res)
     },
