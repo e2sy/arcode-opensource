@@ -137,7 +137,7 @@ Differences from Windows:
 | Sandbox | OS-managed | setuid `chrome-sandbox` or user namespaces, else `--no-sandbox` |
 | Window | frameless, rounded corners | native decorations; transparency off |
 | State | `%APPDATA%\arcode-electron` | `$XDG_CONFIG_HOME/arcode-electron` |
-| Offline helpers | `deps/`, `freebuff/` | not shipped (Windows binaries) |
+| Offline helpers | `deps/`, `freebuff/` | `deps/` via `scripts/fetch-deps.mjs` (WireProxy, curl-impersonate); Tor from `PATH`; `freebuff/` Windows-only |
 
 `out/main/index.js` already branches on `process.platform` for the CLI binary
 name (`opencode-cli` vs `opencode-cli.exe`), the machine-id source

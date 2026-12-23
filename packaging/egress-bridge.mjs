@@ -194,6 +194,9 @@ function curlBinary(root) {
   const bundled = firstExisting([
     path.join(root, 'app', 'deps', 'impersonate', `curl-impersonate${EXE}`),
     path.join(root, 'deps', 'impersonate', `curl-impersonate${EXE}`),
+    // The portable tree keeps helpers beside the app directory
+    // (<tree>/deps next to <tree>/desktop-pkg), so root/.. is the tree top.
+    path.join(root, '..', 'deps', 'impersonate', `curl-impersonate${EXE}`),
   ])
   if (bundled) return bundled
   return pathLookup(IS_WIN ? ['curl.exe', 'curl'] : ['curl-impersonate', 'curl']) ?? 'curl'
@@ -224,11 +227,12 @@ function torPaths(root) {
   const bundled = firstExisting([
     path.join(root, 'app', 'deps', 'tor', `tor${EXE}`),
     path.join(root, 'deps', 'tor', `tor${EXE}`),
+    path.join(root, '..', 'deps', 'tor', `tor${EXE}`),
   ])
   return {
     home,
     exe: bundled ?? pathLookup([`tor${EXE}`, 'tor']) ?? path.join(root, 'app', 'deps', 'tor', `tor${EXE}`),
-    geoip: path.join(root, 'app', 'deps', 'tor', 'geoip'),
+    geoip: bundled ? path.join(path.dirname(bundled), 'geoip') : path.join(root, 'app', 'deps', 'tor', 'geoip'),
     data: path.join(home, 'data'),
     rc: path.join(home, 'torrc'),
     cookie: path.join(home, 'data', 'control_auth_cookie'),
@@ -244,6 +248,7 @@ function wireproxyPath(root) {
   return firstExisting([
     path.join(root, 'app', 'deps', 'wireproxy', `wireproxy${EXE}`),
     path.join(root, 'deps', 'wireproxy', `wireproxy${EXE}`),
+    path.join(root, '..', 'deps', 'wireproxy', `wireproxy${EXE}`),
   ]) ?? pathLookup([`wireproxy${EXE}`, 'wireproxy']) ?? path.join(root, 'app', 'deps', 'wireproxy', `wireproxy${EXE}`)
 }
 

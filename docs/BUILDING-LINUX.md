@@ -47,7 +47,8 @@ This does, in order:
    `node_modules`);
 2. unpacks Electron 44.9.1 (`electron-v44.9.1-linux-<arch>.zip`) into
    `build/linux/arcode/electron`, cached in `vendor/electron/`;
-3. installs production dependencies (`npm install --omit=dev`);
+3. installs production dependencies (`npm install --omit=dev`) and fetches the
+   optional helper binaries (WireProxy, curl-impersonate) into `deps/`;
 4. copies a Linux engine binary from `vendor/opencode-cli` when present and
    writes `opencode-cli.hash`;
 5. drops the launcher at `build/linux/arcode/arcode`;
@@ -59,6 +60,7 @@ Useful flags:
 bash scripts/build-linux.sh --arch arm64           # cross-stage for arm64
 bash scripts/build-linux.sh --skip-electron        # no runtime download
 bash scripts/build-linux.sh --skip-deps            # reuse node_modules
+bash scripts/build-linux.sh --skip-helpers         # no WireProxy/curl download
 bash scripts/build-linux.sh --skip-patch --skip-verify
 bash scripts/build-linux.sh --out build/linux/dev  # alternate output
 ```
@@ -199,6 +201,36 @@ node scripts/test-service-shim.mjs                                    # detectio
 `verify-linux.sh` asserts the pairing: a stock engine must carry the shim, and
 a fork engine must keep the fork client. A mismatch fails the build instead of
 shipping a window that cannot start a session.
+
+## Helper binaries
+
+`scripts/fetch-deps.mjs` downloads the optional helpers into the staged tree,
+using the same `deps/` layout as the Windows runtime:
+
+```
+build/linux/arcode/deps/wireproxy/wireproxy
+build/linux/arcode/deps/impersonate/curl-impersonate
+```
+
+| Helper | Source | Used for |
+| --- | --- | --- |
+| WireProxy | `pufferffish/wireproxy` release | WireGuard IP method |
+| curl-impersonate | `lexiforest/curl-impersonate` release | TLS-fingerprint-preserving egress probes |
+| Tor | distro package (`tor` on `PATH`) | Tor IP method |
+
+Tor has no static Linux build from the Tor Project, so the build does not
+download it. Install it with the package manager (`sudo apt install tor`) or
+copy a binary in:
+
+```bash
+node scripts/fetch-deps.mjs --target build/linux/arcode
+node scripts/fetch-deps.mjs --target build/linux/arcode --arch arm64 --force
+node scripts/fetch-deps.mjs --target build/linux/arcode --tor /usr/bin/tor
+node scripts/fetch-deps.mjs --target build/linux/arcode --skip-wireproxy --json
+```
+
+Missing helpers are not fatal: `packaging/egress-bridge.mjs` falls back to the
+same names on `PATH`, and the Shield reports which ones are bundled.
 
 ## Native modules
 
