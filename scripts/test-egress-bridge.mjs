@@ -103,6 +103,17 @@ await fsp.writeFile(stub, [
   "http.createServer((req, res) => {",
   "  if (req.url === '/api/ping') { res.writeHead(200, {'content-type':'text/plain'}); res.end('pong'); return }",
   "  if (req.url === '/api/stream') { res.writeHead(200, {'content-type':'text/event-stream'}); res.write('data: ok\\n\\n'); res.end(); return }",
+  "  if (req.method === 'POST' && req.url.startsWith('/api/session/') && req.url.endsWith('/prompt')) {",
+  "    let raw = ''",
+  "    req.on('data', (chunk) => { raw += chunk })",
+  "    req.on('end', () => {",
+  "      let parsed = {}",
+  "      try { parsed = JSON.parse(raw || '{}') } catch {}",
+  "      if (!parsed.prompt) { res.writeHead(400, {'content-type':'application/json'}); res.end(JSON.stringify({_tag:'InvalidRequestError', message:'Missing key at [\"prompt\"]'})); return }",
+  "      res.writeHead(200, {'content-type':'application/json'}); res.end(JSON.stringify({data:{id:parsed.id ?? 'msg_stub', sessionID:'ses_stub', prompt:parsed.prompt, delivery:parsed.delivery ?? 'steer'}}))",
+  "    })",
+  "    return",
+  "  }",
   "  if (req.url.startsWith('/api/')) { res.writeHead(200, {'content-type':'text/html; charset=utf-8'}); res.end('<!doctype html><html><body>spa</body></html>'); return }",
   "  if (req.url.startsWith('/vcs')) { res.writeHead(200, {'content-type':'application/json'}); res.end(JSON.stringify({branch:'main',default_branch:'master'})); return }",
   "  res.writeHead(200, {'content-type':'application/json'}); res.end(JSON.stringify({engine:true,url:req.url}))",
@@ -188,6 +199,30 @@ await check('stock HTML fallbacks on fork-only /api routes become JSON', async (
   const statsBody = await stats.json()
   assert(statsBody.data && typeof statsBody.data.sessions === 'number', 'stats shape wrong')
   return 'HTML fallbacks answered with JSON'
+})
+
+await check('fork prompt bodies are translated for the stock engine', async () => {
+  const response = await fetch(bridgeUrl + '/api/session/ses_test/prompt', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      id: 'msg_test',
+      text: 'hello',
+      files: [{ type: 'file', mime: 'text/plain', filename: 'a.txt', url: 'file:///tmp/a.txt' }],
+      agents: [{ name: 'build' }],
+      skills: [{ name: 'x' }],
+      metadata: { source: 'test' },
+      delivery: 'queue',
+    }),
+  })
+  assert(response.status === 200, `prompt status ${response.status}`)
+  const body = await response.json()
+  assert(body.data?.prompt?.text === 'hello', 'prompt text not translated')
+  assert(body.data.prompt.files?.[0]?.uri === 'file:///tmp/a.txt', 'file uri not translated')
+  assert(body.data.prompt.files?.[0]?.name === 'a.txt', 'file name not translated')
+  assert(body.data.prompt.agents?.[0]?.name === 'build', 'agent not translated')
+  assert(body.data.prompt.skills === undefined && body.data.prompt.metadata === undefined, 'fork-only keys leaked into the retry')
+  return 'retried with {prompt:{text,...}}'
 })
 
 await check('unknown egress route returns structured error, not HTML 404', async () => {
