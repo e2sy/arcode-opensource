@@ -53,6 +53,32 @@ Allow UDP `2408`, `500`, `1701`, `4500` and TCP `443`, `80` for WARP. Exclude
 Arcode and Cloudflare WARP from HTTPS/TLS inspection if a local proxy or
 security suite intercepts traffic.
 
+## Linux
+
+The bridge uses the same methods on Linux. Bundled helpers are Windows-only,
+so it falls back to the system binaries on `PATH`:
+
+- `warp-cli` from `/usr/bin`, `/usr/local/bin`, `/snap/bin` or
+  `/opt/cloudflare-warp/bin` (override with `ARCODE_WARP_CLI`).
+- `tor`, `wireproxy`, `ssh` and `curl` from the distribution.
+
+Install or update the Cloudflare client from
+<https://pkg.cloudflareclient.com/>. With the official apt repository and
+root, the Shield `{"action":"update"}` route runs `apt-get update` and
+`apt-get install -y cloudflare-warp`. Without root it returns the exact
+command to run. After install:
+
+```bash
+sudo systemctl enable --now warp-svc
+warp-cli registration new
+warp-cli mode proxy
+warp-cli proxy port 40000
+warp-cli connect
+```
+
+`fix` works the same way: proxy mode, endpoint reset, WireGuard first,
+`warp=on` trace check, registration renewal, protocol flip.
+
 ## PowerShell helper
 
 `scripts/rotate-ip.ps1` runs the same WARP and Tor operations outside the app:

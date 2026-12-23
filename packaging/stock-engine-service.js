@@ -52,6 +52,22 @@ function findBridge() {
   ].find((candidate) => existsSync(candidate))
 }
 
+// The bridge is hosted by its own minimal Electron app. Spawning
+// `electron.exe bridge.mjs` relies on ELECTRON_RUN_AS_NODE, which builds with
+// the RunAsNode fuse disabled ignore - the child then boots the full app and
+// the service start recurses into a fork bomb.
+function findBridgeApp(bridge) {
+  const self = here()
+  const pkgRoot = resolve(self, '..', '..')
+  const roots = [
+    join(dirname(bridge), 'bridge-app'),
+    join(pkgRoot, 'resources', 'bridge-app'),
+    join(pkgRoot, 'packaging', 'bridge-app'),
+    join(pkgRoot, '..', 'packaging', 'bridge-app'),
+  ]
+  return roots.find((candidate) => existsSync(join(candidate, 'package.json')))
+}
+
 function fallback() {
   return join(process.env.XDG_STATE_HOME ?? join(homedir(), '.local', 'state'), 'opencode', 'service.json')
 }
@@ -226,7 +242,7 @@ function childEnv(extra) {
   return env
 }
 
-async function ensure(options = {}) {
+async function ensureOnce(options = {}) {
   const file = options.file ?? fallback()
   const existing = await discover({ file })
   if (existing) return existing
@@ -237,6 +253,19 @@ async function ensure(options = {}) {
   if (typeof binary !== 'string' || binary === '') throw new Error('Missing service command')
 
   const version = typeof options.version === 'string' ? options.version : 'unknown'
+
+  // Another bridge may already own this state file (a second window, or a
+  // stale service.json that discover() rejected because its pid died). Adopt
+  // its lock before spawning anything: every spawn here is a full Electron
+  // binary load, and a retry loop without this check forks hundreds of them.
+  const lock = await readState(join(dirname(file), 'bridge.json'))
+  if (lock && isAlive(lock.pid) && (await reachable(lock.url))) {
+    const adopted = { id: randomUUID(), pid: lock.pid, url: lock.url, version, password: '' }
+    await writeFile(file, JSON.stringify(adopted), { mode: 0o600 }).catch(() => undefined)
+    options.onStart?.('running')
+    return { url: lock.url, auth: { type: 'basic', username: USERNAME, password: '' } }
+  }
+
   options.onStart?.('missing')
 
   const bridge = options.bridge ?? findBridge()
@@ -245,14 +274,15 @@ async function ensure(options = {}) {
   let launchEnv = childEnv(options.env)
   if (bridge && !options.command?.includes('--no-bridge')) {
     // The bridge owns the advertised URL and spawns the engine behind it.
-    // service.json's pid is the bridge, so stop() takes the engine with it.
+    // service.json's pid is the bridge host, so stop() takes the engine with it.
+    const bridgeApp = findBridgeApp(bridge)
     launchBinary = process.execPath
-    launchArgs = [bridge, '--engine', binary, '--state', file]
-    launchEnv = childEnv({
-      ...options.env,
-      ELECTRON_RUN_AS_NODE: '1',
-      ARCODE_BRIDGE: '1',
-    })
+    launchArgs = bridgeApp
+      ? [bridgeApp, '--engine', binary, '--state', file]
+      : [bridge, '--engine', binary, '--state', file]
+    launchEnv = bridgeApp
+      ? childEnv({ ...options.env, ARCODE_BRIDGE: '1' })
+      : childEnv({ ...options.env, ELECTRON_RUN_AS_NODE: '1', ARCODE_BRIDGE: '1' })
   }
 
   const proc = startProcess(launchBinary, launchArgs, launchEnv)
@@ -296,6 +326,17 @@ async function ensure(options = {}) {
 
   proc.release()
   return { url, auth: { type: 'basic', username: USERNAME, password: '' } }
+}
+
+// One ensure() at a time per process: concurrent window starts share the same
+// promise instead of each spawning their own bridge.
+let ensureInFlight = null
+function ensure(options = {}) {
+  if (ensureInFlight) return ensureInFlight
+  ensureInFlight = ensureOnce(options).finally(() => {
+    ensureInFlight = null
+  })
+  return ensureInFlight
 }
 
 export const Service = { discover, ensure, stop, headers }

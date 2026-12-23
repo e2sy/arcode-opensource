@@ -836,8 +836,8 @@ function releaseBridgeLock(lockFile) {
   } catch {}
 }
 
-async function main() {
-  const opts = parseArgs(process.argv.slice(2))
+export async function main(argv = process.argv.slice(2)) {
+  const opts = parseArgs(argv)
   const root = repoRoot()
   const stateFile = opts.state ?? path.join(os.homedir(), '.local', 'state', 'opencode', 'service.json')
   const file = configPath(stateFile)
@@ -1200,7 +1200,17 @@ async function main() {
   })
 }
 
-main().catch((err) => {
-  console.error(`[egress-bridge] ${err.stack ?? err}`)
-  process.exit(1)
-})
+const invokedDirectly = (() => {
+  try {
+    return !!process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)
+  } catch {
+    return false
+  }
+})()
+
+if (invokedDirectly) {
+  main().catch((err) => {
+    console.error(`[egress-bridge] ${err.stack ?? err}`)
+    process.exit(1)
+  })
+}

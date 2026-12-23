@@ -34,6 +34,7 @@ const SHIM_SOURCE = path.join(REPO_ROOT, 'packaging', 'stock-engine-service.js')
 const SHIM_MARKER = 'arcode-open-source: stock-engine service shim'
 const BRIDGE_SOURCE = path.join(REPO_ROOT, 'packaging', 'egress-bridge.mjs')
 const BRIDGE_MARKER = 'arcode-open-source: local egress bridge'
+const BRIDGE_APP_DIR = path.join(REPO_ROOT, 'packaging', 'bridge-app')
 const SERVICE_FLAG = '--service'
 
 // --- anchors -----------------------------------------------------------------
@@ -189,14 +190,39 @@ function installBridge(mainPath, flags) {
   }
   const syntax = syntaxCheck(source, mainPath)
   if (syntax) throw new Error(`bridge fails node --check: ${syntax}`)
+  let applied = false
   if (info.state === 'present' && info.bytes === Buffer.byteLength(source, 'utf8')) {
-    return { ...info, applied: false }
+    applied = false
+  } else {
+    if (!flags.dryRun) {
+      fs.mkdirSync(path.dirname(info.target), { recursive: true })
+      fs.writeFileSync(info.target, source, 'utf8')
+    }
+    applied = !flags.dryRun
   }
-  if (!flags.dryRun) {
-    fs.mkdirSync(path.dirname(info.target), { recursive: true })
-    fs.writeFileSync(info.target, source, 'utf8')
+  const app = installBridgeApp(info.target, flags)
+  return { ...info, state: info.state === 'present' ? (applied ? 'updated' : 'present') : 'installed', applied, bytes: Buffer.byteLength(source, 'utf8'), bridgeApp: app }
+}
+
+// The bridge runs inside a minimal Electron app (packaging/bridge-app) so the
+// service start never re-enters the main application.
+function installBridgeApp(bridgeTarget, flags) {
+  const destDir = path.join(path.dirname(bridgeTarget), 'bridge-app')
+  const files = ['package.json', 'main.js']
+  let changed = false
+  for (const name of files) {
+    const source = fs.readFileSync(path.join(BRIDGE_APP_DIR, name), 'utf8')
+    const dest = path.join(destDir, name)
+    let current = null
+    try { current = fs.readFileSync(dest, 'utf8') } catch {}
+    if (current === source) continue
+    if (!flags.dryRun) {
+      fs.mkdirSync(destDir, { recursive: true })
+      fs.writeFileSync(dest, source, 'utf8')
+    }
+    changed = true
   }
-  return { ...info, state: info.state === 'present' ? 'updated' : 'installed', applied: !flags.dryRun, bytes: Buffer.byteLength(source, 'utf8') }
+  return { state: changed ? 'installed' : 'present', target: destDir, applied: !flags.dryRun && changed }
 }
 
 function installShim(mainPath, flags) {

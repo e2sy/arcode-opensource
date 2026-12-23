@@ -63,6 +63,18 @@ bundled OpenCode CLI binary, rebranded for Arcode. The desktop shell discovers
 it via `resources/opencode-cli.version` and validates it against
 `opencode-cli.exe.hash` (SHA-256).
 
+### Egress bridge host — `resources/bridge-app/`
+
+`resources/egress-bridge.mjs` answers the `/_arcodeapp/egress*` and
+`/_olliecode/egress*` routes the renderer's Usage Shield calls, proxies every
+other request (including SSE) to the engine, and owns IP rotation. It runs
+inside `resources/bridge-app/`, a minimal Electron app, rather than as
+`electron.exe bridge.mjs` with `ELECTRON_RUN_AS_NODE=1`: builds with the
+RunAsNode fuse disabled ignore that variable and the child would boot the full
+application instead, recursing into a process explosion. The bridge holds a
+`bridge.json` lock per state file, so a second start adopts the running
+instance instead of spawning another engine.
+
 ### 5. Offline helpers — `deps/`
 
 - `deps/tor` — Tor client plus GeoIP database.
