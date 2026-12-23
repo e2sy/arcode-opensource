@@ -39,6 +39,12 @@ const EXE = IS_WIN ? '.exe' : ''
 const BRIDGE_MARKER = 'arcode-open-source: local egress bridge'
 const BRIDGE_LOCK_ENTRY = 'bridge.json'
 const TRACE_URL = 'https://www.cloudflare.com/cdn-cgi/trace'
+
+// Tests and odd networks can point the trace at another endpoint; the
+// default stays Cloudflare's.
+function traceUrl() {
+  return process.env.ARCODE_TRACE_URL || TRACE_URL
+}
 const WARP_INSTALL_URL = IS_WIN ? 'https://one.dash.cloudflare.com/' : 'https://pkg.cloudflareclient.com/'
 const WARP_DOWNLOAD_URL = IS_WIN
   ? 'https://pkg.cloudflareclient.com/releases/CloudflareWARP.exe'
@@ -153,10 +159,14 @@ function pathLookup(names) {
 function run(command, args, opts = {}) {
   return new Promise((resolve) => {
     const timeout = opts.timeout ?? REQUEST_TIMEOUT_MS
+    // Windows .cmd/.bat wrappers (custom warp-cli/tor launchers) need cmd.exe;
+    // Node rejects them with EINVAL when spawned directly.
+    const isBatch = IS_WIN && /\.(cmd|bat)$/i.test(command)
     let child
     try {
-      child = spawn(command, args, {
+      child = spawn(isBatch ? `"${command}"` : command, args, {
         windowsHide: true,
+        shell: isBatch,
         stdio: ['ignore', 'pipe', 'pipe'],
         env: { ...process.env, ...(opts.env ?? {}) },
       })
@@ -266,7 +276,7 @@ async function trace(socksPort = null, curl = null) {
   const started = Date.now()
   const args = ['-sS', '--max-time', String(TRACE_TIMEOUT_MS / 1000)]
   if (socksPort) args.push('--socks5-hostname', `127.0.0.1:${socksPort}`)
-  args.push(TRACE_URL)
+  args.push(traceUrl())
   const result = await run(curl ?? 'curl', args, { timeout: TRACE_TIMEOUT_MS + 2000 })
   if (!result.ok) return { ok: false, error: result.stderr || result.stdout || 'trace failed' }
   const map = {}
@@ -311,8 +321,8 @@ async function refreshCapabilities(caps, root) {
     const status = await run(exe, ['status'], { timeout: 5000 })
     const text = (status.stdout || status.stderr).trim()
     caps.warpStatusText = text.split(/\r?\n/)[0] || 'Unknown'
-    caps.warpConnected = /^Connected/i.test(text)
-    caps.warpProxyOpen = await portOpen(40000)
+    caps.warpConnected = warpStatusConnected(text)
+    caps.warpProxyOpen = await portOpen(warpProxyPort())
   } else {
     caps.warpConnected = false
     caps.warpProxyOpen = false
@@ -332,17 +342,55 @@ function warpRun(exe, args, opts = {}) {
   return run(exe, args, { timeout: opts.timeout ?? 20000 })
 }
 
+const WARP_PROXY_PORT_DEFAULT = 40000
+
+// warp-cli 2026 prints `Status update: Connected` (older builds print
+// `Connected`, JSON builds print {"status":"Connected"}). `Disconnected`
+// contains the word `connected`, so the negative forms are checked first.
+export function warpStatusConnected(text) {
+  const raw = String(text ?? '')
+  if (/\bdisconnected\b/i.test(raw)) return false
+  if (/\bconnecting\b/i.test(raw)) return false
+  return /\bconnected\b/i.test(raw) || /"status"\s*:\s*"Connected"/i.test(raw)
+}
+
+// The proxy port is configurable in warp-cli; tests and unusual installs can
+// override it without editing the bridge.
+function warpProxyPort() {
+  const fromEnv = Number(process.env.ARCODE_WARP_PROXY_PORT)
+  return Number.isInteger(fromEnv) && fromEnv > 0 && fromEnv < 65536 ? fromEnv : WARP_PROXY_PORT_DEFAULT
+}
+
 async function waitWarpConnected(exe, seconds) {
   const deadline = Date.now() + seconds * 1000
   while (Date.now() < deadline) {
     const status = await warpRun(exe, ['status'], { timeout: 5000 })
-    if (/^Connected/i.test((status.stdout || status.stderr).trim())) {
+    if (warpStatusConnected(status.stdout || status.stderr)) {
       await new Promise((r) => setTimeout(r, 700))
       return true
     }
     await new Promise((r) => setTimeout(r, 700))
   }
   return false
+}
+
+// A proxy-mode tunnel is only useful when the loopback proxy answers, so
+// verify traffic instead of trusting the client's own status line.
+async function warpProxyTrace(root, timeoutMs = 15000) {
+  const curl = curlBinary(root)
+  const port = warpProxyPort()
+  const deadline = Date.now() + timeoutMs
+  let last = { ok: false, error: `WARP proxy 127.0.0.1:${port} is not listening` }
+  while (Date.now() < deadline) {
+    if (await portOpen(port)) {
+      last = await trace(port, curl)
+      if (last.ok && last.warp === 'on') return last
+    } else {
+      last = { ok: false, error: `WARP proxy 127.0.0.1:${port} is not listening` }
+    }
+    await new Promise((r) => setTimeout(r, 500))
+  }
+  return last
 }
 
 // The 26% hang is MASQUE / Happy Eyeballs failing to establish QUIC through a
@@ -352,86 +400,136 @@ async function waitWarpConnected(exe, seconds) {
 async function fixWarp(root, caps, config) {
   const exe = warpCliPath()
   if (!exe) throw new Error(`warp-cli not found on this ${process.platform} host. Install Cloudflare WARP first.`)
-  const curl = curlBinary(root)
-  const proxyPort = 40000
+  const proxyPort = warpProxyPort()
 
-  await warpRun(exe, ['disconnect'])
-  await warpRun(exe, ['mode', 'proxy'])
-  await warpRun(exe, ['proxy', 'port', String(proxyPort)])
-  await warpRun(exe, ['tunnel', 'endpoint', 'reset'])
-  await warpRun(exe, ['tunnel', 'protocol', 'set', 'WireGuard'])
+  // Ground truth first: a tunnel that already passes traffic needs no fix.
+  // Tearing it down on a status-text mismatch is what left WARP down before.
+  const existing = await warpProxyTrace(root)
+  if (existing.ok) return { ok: true, protocol: 'current', proxyPort, trace: existing, reused: true }
+
+  const settings = await warpRun(exe, ['settings'], { timeout: 5000 })
+  const settingsText = settings.stdout || settings.stderr
+  const current = (
+    /WARP tunnel protocol:\s*(\w+)/i.exec(settingsText)?.[1] ??
+    /protocol:\s*(masque|wireguard)/i.exec(settingsText)?.[1] ??
+    'MASQUE'
+  ).toUpperCase()
+  const attempts = [current, current === 'MASQUE' ? 'WIREGUARD' : 'MASQUE']
+  const failures = []
+
+  for (const protocol of attempts) {
+    await warpRun(exe, ['mode', 'proxy'])
+    await warpRun(exe, ['proxy', 'port', String(proxyPort)])
+    await warpRun(exe, ['tunnel', 'protocol', 'set', protocol === 'WIREGUARD' ? 'WireGuard' : 'MASQUE'])
+    await warpRun(exe, ['connect'], { timeout: 30000 })
+    if (!(await waitWarpConnected(exe, 25))) {
+      failures.push(`${protocol}: warp-cli never reported Connected`)
+      continue
+    }
+    const verified = await warpProxyTrace(root, 20000)
+    if (verified.ok) return { ok: true, protocol, proxyPort, trace: verified }
+    failures.push(`${protocol}: connected but the proxy trace failed (${verified.error})`)
+  }
+
+  // Put the client back on the protocol it started with and leave it
+  // connected; a failed "fix" must not be the thing that breaks egress.
+  await warpRun(exe, ['tunnel', 'protocol', 'set', current === 'WIREGUARD' ? 'WireGuard' : 'MASQUE'])
   await warpRun(exe, ['connect'], { timeout: 30000 })
-
-  if (!(await waitWarpConnected(exe, 20))) {
-    const status = await warpRun(exe, ['status'], { timeout: 5000 })
-    throw new Error(`WARP did not connect in WireGuard mode (${(status.stdout || status.stderr).trim().slice(0, 140)}). Allow UDP 2408/500/1701/4500 and TCP 443/80, exclude WARP from TLS scanning, then retry.`)
-  }
-  const verified = await trace(proxyPort, curl)
-  if (verified.ok && verified.warp === 'on') {
-    return { ok: true, protocol: 'WireGuard', proxyPort, trace: verified }
-  }
-
-  // WireGuard connected but no traffic: reissue the registration and retry.
-  await warpRun(exe, ['registration', 'delete'])
-  await warpRun(exe, ['registration', 'new'])
-  await warpRun(exe, ['disconnect'])
-  await warpRun(exe, ['connect'], { timeout: 30000 })
-  if (!(await waitWarpConnected(exe, 20))) {
-    throw new Error('WARP registration was renewed but did not connect. Check firewall rules and retry.')
-  }
-  const second = await trace(proxyPort, curl)
-  if (second.ok && second.warp === 'on') {
-    return { ok: true, protocol: 'WireGuard', proxyPort, trace: second, renewed: true }
-  }
-  throw new Error('WARP connects but traffic does not pass. Try Tor or a custom proxy, and allow UDP 2408/500/1701/4500 and TCP 443/80.')
+  throw new Error(`WARP proxy could not pass traffic (${failures.join('; ')}).`)
 }
 
 async function rotateWarp(root, caps, config) {
   const exe = warpCliPath()
   if (!exe) throw new Error(`warp-cli not found on this ${process.platform} host. Install Cloudflare WARP first.`)
-  const curl = curlBinary(root)
-  const status = await warpRun(exe, ['status'], { timeout: 5000 })
-  const text = (status.stdout || status.stderr).trim()
-  if (!/^Connected/i.test(text) || /connecting|26%/i.test(text)) {
-    return fixWarp(root, caps, config)
+  const proxyPort = warpProxyPort()
+
+  let before = await warpProxyTrace(root)
+  if (!before.ok) before = (await fixWarp(root, caps, config)).trace
+
+  // A real hop means a new WARP registration. A protocol toggle keeps the
+  // same device identity and usually the same exit IP, which is the
+  // `103.157.93.211 -> 103.157.93.211` failure.
+  const attempts = []
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    await warpRun(exe, ['registration', 'delete'], { timeout: 30000 })
+    const created = await warpRun(exe, ['registration', 'new'], { timeout: 60000 })
+    if (!created.ok) {
+      attempts.push(`registration new failed: ${(created.stderr || created.stdout).trim().slice(0, 120)}`)
+      continue
+    }
+    await warpRun(exe, ['connect'], { timeout: 30000 })
+    if (!(await waitWarpConnected(exe, 25))) {
+      attempts.push('renewed registration did not connect')
+      continue
+    }
+    const after = await warpProxyTrace(root, 20000)
+    if (!after.ok) {
+      attempts.push(`renewed registration did not pass traffic: ${after.error}`)
+      continue
+    }
+    if (!before?.ip || after.ip !== before.ip) {
+      return { ok: true, protocol: 'registration', proxyPort, trace: after, renewed: true }
+    }
+    before = after
+    attempts.push(`registration hop returned the same exit IP ${after.ip}`)
   }
 
-  const before = await trace(40000, curl)
-  const protocol = await warpRun(exe, ['settings'], { timeout: 5000 })
-  const current = /WARP tunnel protocol:\s*(\w+)/i.exec(protocol.stdout)?.[1] ?? 'WireGuard'
-  const next = current === 'WireGuard' ? 'MASQUE' : 'WireGuard'
+  // Sticky IP: try the other tunnel protocol once, then report honestly
+  // instead of claiming a hop that did not happen.
+  const settings = await warpRun(exe, ['settings'], { timeout: 5000 })
+  const current = /WARP tunnel protocol:\s*(\w+)/i.exec(settings.stdout || settings.stderr)?.[1] ?? 'MASQUE'
+  const next = /masque/i.test(current) ? 'WireGuard' : 'MASQUE'
   await warpRun(exe, ['tunnel', 'protocol', 'set', next])
-  await warpRun(exe, ['disconnect'])
   await warpRun(exe, ['connect'], { timeout: 30000 })
-
-  if (!(await waitWarpConnected(exe, 20))) {
-    await warpRun(exe, ['tunnel', 'protocol', 'set', current])
-    await warpRun(exe, ['disconnect'])
-    await warpRun(exe, ['connect'], { timeout: 30000 })
-    if (!(await waitWarpConnected(exe, 15))) return fixWarp(root, caps, config)
-  }
-  const after = await trace(40000, curl)
-  if (!after.ok || after.warp !== 'on') return fixWarp(root, caps, config)
-  if (before.ok && before.ip === after.ip) {
-    await warpRun(exe, ['registration', 'delete'])
-    await warpRun(exe, ['registration', 'new'])
-    await warpRun(exe, ['disconnect'])
-    await warpRun(exe, ['connect'], { timeout: 30000 })
-    if (await waitWarpConnected(exe, 20)) {
-      const fresh = await trace(40000, curl)
-      if (fresh.ok && fresh.warp === 'on') return { ok: true, protocol: 'WireGuard', proxyPort: 40000, trace: fresh, renewed: true }
+  if (await waitWarpConnected(exe, 20)) {
+    const after = await warpProxyTrace(root, 15000)
+    if (after.ok) {
+      const sameIp = before?.ip === after.ip
+      return {
+        ok: true,
+        protocol: next,
+        proxyPort,
+        trace: after,
+        renewed: true,
+        sameIp,
+        note: sameIp ? `WARP identity renewed but exit IP ${after.ip} is sticky` : undefined,
+      }
     }
   }
-  return { ok: true, protocol: next, proxyPort: 40000, trace: after }
+  throw new Error(`WARP did not produce a working hop (${attempts.join('; ')})`)
+}
+
+function readTail(file, max = 400) {
+  try {
+    return fs.readFileSync(file, 'utf8').trim().split(/\r?\n/).slice(-3).join(' | ').slice(-max)
+  } catch {
+    return ''
+  }
+}
+
+async function freePort(from) {
+  for (let port = from; port < from + 200; port += 1) {
+    if (!(await portOpen(port))) return port
+  }
+  throw new Error(`no free loopback port near ${from}`)
 }
 
 async function ensureTor(root) {
   const tor = torPaths(root)
   if (!fs.existsSync(tor.exe)) throw new Error(`tor not found (looked for ${tor.exe}). Install Tor or restore app/deps/tor.`)
   if (await portOpen(tor.socksPort) && await portOpen(tor.controlPort)) return { started: false, ...tor }
+  // Another Tor can own the SOCKS port without exposing our control port;
+  // move to a free pair instead of failing to bind.
+  if (await portOpen(tor.socksPort)) {
+    tor.socksPort = await freePort(tor.socksPort + 2)
+    tor.controlPort = await freePort(tor.controlPort + 2)
+  }
 
   await fsp.mkdir(tor.data, { recursive: true })
   await fsp.mkdir(tor.home, { recursive: true })
+  // A crashed Tor leaves data/lock behind and the next start exits with code 1
+  // before it bootstraps.
+  await fsp.rm(path.join(tor.data, 'lock'), { force: true })
   const lines = [
     `SocksPort 127.0.0.1:${tor.socksPort}`,
     `ControlPort 127.0.0.1:${tor.controlPort}`,
@@ -457,14 +555,18 @@ async function ensureTor(root) {
   child.stderr?.pipe(err)
   child.once('close', () => { out.end(); err.end() })
 
-  const deadline = Date.now() + 15000
+  const deadline = Date.now() + 60000
   while (Date.now() < deadline) {
+    if (child.exitCode !== null) {
+      const tail = readTail(tor.errLog) || readTail(tor.outLog) || readTail(tor.log)
+      throw new Error(`tor exited during bootstrap (code ${child.exitCode})${tail ? `: ${tail}` : ''}`)
+    }
     if (await portOpen(tor.socksPort) && await portOpen(tor.controlPort)) {
       return { started: true, ...tor }
     }
     await new Promise((r) => setTimeout(r, 250))
   }
-  throw new Error('Tor did not open its SOCKS and control ports within 15s. See ' + tor.errLog)
+  throw new Error('Tor did not open its SOCKS and control ports within 60s. See ' + tor.errLog)
 }
 
 async function rotateTor(root) {
@@ -574,7 +676,7 @@ function proxyTrace(proxy, curl, viaWarp) {
   const host = parsed.hostname
   const port = Number(parsed.port || (parsed.protocol === 'https:' ? 443 : 1080))
   const args = ['-sS', '--max-time', String(TRACE_TIMEOUT_MS / 1000)]
-  if (viaWarp) args.push('--socks5-hostname', '127.0.0.1:40000')
+  if (viaWarp) args.push('--socks5-hostname', `127.0.0.1:${warpProxyPort()}`)
   if (parsed.protocol === 'socks5:' || parsed.protocol === 'socks5h:') {
     args.push('--socks5-hostname', `${host}:${port}`)
   } else {
@@ -583,7 +685,7 @@ function proxyTrace(proxy, curl, viaWarp) {
   if (parsed.username || parsed.password) {
     args.push('--proxy-userpwd', `${decodeURIComponent(parsed.username)}:${decodeURIComponent(parsed.password)}`)
   }
-  args.push(TRACE_URL)
+  args.push(traceUrl())
   return run(curl, args, { timeout: TRACE_TIMEOUT_MS + 2000 }).then((result) => {
     if (!result.ok) return { ok: false, error: result.stderr || 'proxy trace failed' }
     const map = {}
@@ -600,7 +702,7 @@ async function rotateProxyPool(config, root) {
   const enabled = (config.proxies ?? []).filter((p) => p.enabled !== false && p.url)
   if (enabled.length === 0) throw new Error('No proxies configured in the pool')
   const start = Number(config.activeProxyIndex ?? 0)
-  const viaWarp = !!config.chainProxiesViaWarp && !!(warpCliPath() && (await portOpen(40000)))
+  const viaWarp = !!config.chainProxiesViaWarp && !!(warpCliPath() && (await portOpen(warpProxyPort())))
   for (let offset = 1; offset <= enabled.length; offset += 1) {
     const index = (start + offset) % enabled.length
     const checked = await proxyTrace(enabled[index], curl, viaWarp)
@@ -1284,7 +1386,8 @@ export async function main(argv = process.argv.slice(2)) {
   const caps = await refreshCapabilities(capabilities(root), root)
   if (caps.warpConnected) {
     const curl = curlBinary(root)
-    const initial = await trace(await portOpen(40000) ? 40000 : null, curl)
+    const warpPort = warpProxyPort()
+    const initial = await trace(await portOpen(warpPort) ? warpPort : null, curl)
     if (initial.ok) {
       state.currentIp = initial.ip
       state.currentColo = initial.colo
@@ -1310,7 +1413,7 @@ export async function main(argv = process.argv.slice(2)) {
         case '/egress/config': {
           Object.assign(config, body.config ?? body)
           if (body.probe) {
-            const checked = await trace(caps.warpConnected && caps.warpProxyOpen ? 40000 : null, curlBinary(root))
+            const checked = await trace(caps.warpConnected && caps.warpProxyOpen ? warpProxyPort() : null, curlBinary(root))
             if (checked.ok) {
               state.currentIp = checked.ip
               state.currentColo = checked.colo
@@ -1324,7 +1427,7 @@ export async function main(argv = process.argv.slice(2)) {
           return
         }
         case '/egress/probe': {
-          const socks = body.socksPort ?? (caps.warpConnected && caps.warpProxyOpen ? 40000 : caps.torPortOpen ? caps.activeTorPort : null)
+          const socks = body.socksPort ?? (caps.warpConnected && caps.warpProxyOpen ? warpProxyPort() : caps.torPortOpen ? caps.activeTorPort : null)
           const checked = await trace(socks, curlBinary(root))
           if (checked.ok) {
             state.currentIp = checked.ip
