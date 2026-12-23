@@ -69,8 +69,8 @@ session workspace, `Connected` model handshake and a streamed reply.*
 | 📄 | **Document previews** | In-app preview and edit for `.docx`, `.xlsx` and `.pptx`, rendered with bundled WebAssembly engines. |
 | 🎨 | **25 themes** | 17 dark and 8 light palettes — Aurora, Graphite, Ink, Lagoon, Neon, Vapor, Midnight, Phosphor, Paper, Sakura, Porcelain and more. |
 | 🔀 | **Diff & Git** | Integrated diff viewer and Git status inside the workspace. |
-| 🛡️ | **Egress Shield** | Engine-backed egress actions (Tor, WireProxy, warp, harvest) on `/_arcodeapp/*` routes, with prefix fallback when an engine speaks the legacy route. |
-| ⚡ | **Offline helpers** | Windows builds ship Tor, WireProxy and curl-impersonate in `deps/`, plus `freebuff` helpers in `freebuff/`. |
+| 🛡️ | **Egress Shield** | Bridge-backed egress actions (Tor, WireProxy, warp, harvest) on `/_arcodeapp/*` routes, with prefix fallback when an engine speaks the legacy route. |
+| ⚡ | **Offline helpers** | Windows ships Tor, WireProxy and curl-impersonate in `deps/`, plus `freebuff` helpers in `freebuff/`. Linux bundles WireProxy and curl-impersonate via `scripts/fetch-deps.mjs` and uses the distro Tor. |
 | 🧩 | **Readable source** | The main bundle is the source of truth — no obfuscation, no loader, no hidden layer. |
 
 ---
@@ -90,6 +90,19 @@ nothing needs root.
 - **[`installer/linux/`](installer/linux/install.sh)** adds a rootless installer, uninstaller path, `ai.arcode.desktop` entry, hicolor 32–256 icons, and AppStream metadata.
 - **[`.github/workflows/linux.yml`](.github/workflows/linux.yml)** runs source checks on `ubuntu-24.04` and builds the x64 tarball in CI.
 - Docs: [`docs/BUILDING-LINUX.md`](docs/BUILDING-LINUX.md), [`docs/INSTALL-LINUX.md`](docs/INSTALL-LINUX.md).
+
+### Platform parity
+
+Same shell, same bridge routes, different engine packaging.
+
+| Area | Windows x64 | Linux x64 / arm64 |
+| --- | --- | --- |
+| Desktop shell | Electron + `desktop-pkg` | same |
+| Engine | Arcode fork CLI (`opencode-cli.exe`) | stock npm OpenCode + service shim; fork-only routes answered by the bridge |
+| Egress Shield | `/_arcodeapp/egress*` on the bridge | same routes, same bridge |
+| IP methods | WARP, Tor, WireGuard, proxy pool, Worker, SSH | same; WARP needs the Cloudflare client, Tor comes from PATH or `deps/` |
+| Bundled helpers | Tor, WireProxy, curl-impersonate | WireProxy and curl-impersonate via `scripts/fetch-deps.mjs`; Tor from the distro |
+| Freebuff engine | `freebuff/` auxiliary engine | not shipped (no Linux build) |
 
 ### The engine finds itself
 
@@ -301,7 +314,7 @@ arcode/
 │  ├─ out/renderer/           SPA: HTML, JS chunks, CSS, fonts, wasm previews
 │  ├─ resources/              engine binary + version + hash + icons
 │  └─ node_modules/           runtime deps (@lydell/node-pty, ...)
-├─ deps/                      Windows-only offline helpers (Tor, WireProxy, ...)
+├─ deps/                      offline helpers (Tor, WireProxy, curl-impersonate)
 ├─ freebuff/                  Windows-only auxiliary engine (freebuff.exe, ...)
 └─ VERSION
 ```

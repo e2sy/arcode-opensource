@@ -85,9 +85,10 @@ Or, for a package install: `sudo apt remove arcode`.
 
 ## Known limits on this build
 
-- The bundled offline helpers (`deps/tor`, `deps/wireproxy`,
-  `deps/impersonate`, `freebuff/`) are Windows binaries and are not shipped in
-  the Linux tree.
+- Helper binaries: the Linux build can carry `deps/wireproxy` and
+  `deps/impersonate` (fetched by `scripts/fetch-deps.mjs`); Tor comes from the
+  distro package (`tor` on `PATH`) or a binary dropped in `deps/tor/`. The
+  `freebuff/` auxiliary engine is Windows-only.
 - Auto-update is not wired for Linux; replace the tree to upgrade.
 
 ## Engine binary

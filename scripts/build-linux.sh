@@ -37,6 +37,7 @@ out=$repo/build/linux/arcode
 electron_version=
 skip_electron=0
 skip_deps=0
+skip_helpers=0
 skip_patch=0
 skip_verify=0
 skip_engine=0
@@ -51,6 +52,7 @@ while [ $# -gt 0 ]; do
         --electron-version) electron_version=${2:?--electron-version needs a value}; shift 2 ;;
         --skip-electron) skip_electron=1; shift ;;
         --skip-deps) skip_deps=1; shift ;;
+        --skip-helpers) skip_helpers=1; shift ;;
         --skip-patch) skip_patch=1; shift ;;
         --skip-verify) skip_verify=1; shift ;;
         --skip-engine) skip_engine=1; shift ;;
@@ -157,6 +159,19 @@ else
     command -v npm >/dev/null 2>&1 || die 'npm not found (needed for runtime dependencies)'
     printf '  installing production dependencies (node-pty builds from source)\n'
     ( cd -- "$out/desktop-pkg" && npm install --omit=dev --no-audit --no-fund --loglevel=error )
+fi
+
+# --- 3b. helper binaries ------------------------------------------------------
+# wireproxy and curl-impersonate are optional: the bridge also accepts them
+# from PATH. Tor has no static Linux build, so it stays a distro package
+# unless a tor binary is dropped in deps/tor by hand.
+if [ "$skip_helpers" -eq 1 ]; then
+    printf '\n[3b] Helper binaries skipped (--skip-helpers)\n'
+else
+    printf '\n[3b] Helper binaries (wireproxy, curl-impersonate)\n'
+    if ! node scripts/fetch-deps.mjs --target "$out" --arch "$arch"; then
+        printf '  helpers not fetched (network?); the bridge falls back to PATH\n'
+    fi
 fi
 
 # --- 4. engine binary + launcher --------------------------------------------

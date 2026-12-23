@@ -75,6 +75,9 @@ jobs:
       - name: Stage, patch and verify (installs production dependencies)
         run: bash scripts/build-linux.sh
 
+      - name: Egress Shield and /api compat against the stock engine
+        run: node scripts/test-linux-egress.mjs --tree build/linux/arcode --require
+
       - name: Package tarball
         run: bash scripts/package-release-linux.sh --arch x64
 
