@@ -1,0 +1,59 @@
+# Standalone Backend and Multi-CLI Proxy
+
+Arcode's egress bridge (`packaging/egress-bridge.mjs`) can run on its own under standard Node.js (22+) without Electron, the renderer bundle, or a local `opencode-cli` binary. You can point it at any HTTP or HTTPS upstream host with an API key and authentication header style, or use it to wrap a local CLI server while routing outbound traffic through the active egress transport.
+
+## Running without Electron
+
+Start the standalone CLI directly from the repository:
+
+```bash
+node scripts/arcode-backend.mjs start \
+  --upstream https://api.anthropic.com \
+  --auth x-api-key \
+  --api-key "$ANTHROPIC_API_KEY" \
+  --port 4318
+```
+
+You can also pick a built-in CLI preset instead of specifying the host and header style by hand:
+
+```bash
+node scripts/arcode-backend.mjs presets
+node scripts/arcode-backend.mjs start --preset codex --api-key "$OPENAI_API_KEY" --port 4318
+```
+
+Built-in presets cover `claude-code`, `codex`, `gemini`, `openrouter`, `opencode`, and `custom`.
+
+## Multi-profile configuration
+
+Generate a starter configuration file and serve multiple upstreams from one backend instance:
+
+```bash
+node scripts/arcode-backend.mjs init --out ./arcode-backend.json
+node scripts/arcode-backend.mjs start --config ./arcode-backend.json
+```
+
+Values beginning with `$` (such as `$ANTHROPIC_API_KEY` or `$ARCODE_BACKEND_SERVER_KEY`) are read from the environment at startup so secrets do not need to be written into the file.
+
+A single running backend can serve its `defaultProfile` at the root path and every named profile under `/p/<profile>/...`. To print the shell environment variables needed to point a CLI at the backend, run:
+
+```bash
+eval "$(node scripts/arcode-backend.mjs env --config ./arcode-backend.json --profile claude-code --url http://127.0.0.1:4318 --prefix)"
+```
+
+## Local engine mode with egress routing
+
+When you pass `--engine <path>` (with optional `--engine-args`), the backend spawns the local CLI server instead of proxying to a remote host. If an egress proxy is active (Cloudflare WARP, Tor, WireGuard via `wireproxy`, SSH dynamic tunnel, or a proxy pool entry), the backend injects `HTTP_PROXY`, `HTTPS_PROXY`, and `ALL_PROXY` into the spawned process environment.
+
+## Control routes and inbound authentication
+
+- `GET /health` returns backend mode, active profile, configured profile names, and egress status.
+- `GET /egress`, `POST /egress/config`, `POST /egress/probe`, `POST /egress/rotate`, and the remaining egress routes work under both `/egress/*` and the desktop `/_arcodeapp/egress*` prefix.
+- Passing `--server-key <key>` (or setting `ARCODE_BACKEND_SERVER_KEY`) requires clients to present that key via `Authorization: Bearer`, `x-api-key`, `x-goog-api-key`, or `x-arcode-key`.
+
+## Exporting a stripped standalone directory
+
+To strip the Electron desktop shell, installers, and renderer out completely and write a self-contained zero-dependency Node.js backend package to another folder, run:
+
+```bash
+node scripts/arcode-backend.mjs export --out ~/arcode-backend
+```
