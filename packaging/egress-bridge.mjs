@@ -732,144 +732,6 @@ function warpProxyPort() {
   return Number.isInteger(fromEnv) && fromEnv > 0 && fromEnv < 65536 ? fromEnv : WARP_PROXY_PORT_DEFAULT
 }
 
-async function waitWarpConnected(exe, seconds) {
-  const deadline = Date.now() + seconds * 1000
-  while (Date.now() < deadline) {
-    const status = await warpRun(exe, ['status'], { timeout: 5000 })
-    if (warpStatusConnected(status.stdout || status.stderr)) {
-      await new Promise((r) => setTimeout(r, 700))
-      return true
-    }
-    await new Promise((r) => setTimeout(r, 700))
-  }
-  return false
-}
-
-// A proxy-mode tunnel is only useful when the loopback proxy answers, so
-// verify traffic instead of trusting the client's own status line.
-async function warpProxyTrace(root, timeoutMs = 15000) {
-  const curl = curlBinary(root)
-  const port = warpProxyPort()
-  const deadline = Date.now() + timeoutMs
-  let last = { ok: false, error: `WARP proxy 127.0.0.1:${port} is not listening` }
-  while (Date.now() < deadline) {
-    if (await portOpen(port)) {
-      last = await trace(port, curl)
-      if (last.ok && last.warp === 'on') return last
-    } else {
-      last = { ok: false, error: `WARP proxy 127.0.0.1:${port} is not listening` }
-    }
-    await new Promise((r) => setTimeout(r, 500))
-  }
-  return last
-}
-
-// The 26% hang is MASQUE / Happy Eyeballs failing to establish QUIC through a
-// TLS-inspecting firewall or UDP-blocked network. WireGuard over UDP 2408 or
-// TCP fallback is the reliable path; proxy mode on 127.0.0.1:40000 lets the
-// trace verify actual traffic instead of trusting the client's own status.
-async function fixWarp(root, caps, config) {
-  const exe = warpCliPath()
-  if (!exe) throw new Error(`warp-cli not found on this ${process.platform} host. Install Cloudflare WARP first.`)
-  const proxyPort = warpProxyPort()
-
-  // Ground truth first: a tunnel that already passes traffic needs no fix.
-  // Tearing it down on a status-text mismatch is what left WARP down before.
-  const existing = await warpProxyTrace(root)
-  if (existing.ok) return { ok: true, protocol: 'current', proxyPort, trace: existing, reused: true }
-
-  const settings = await warpRun(exe, ['settings'], { timeout: 5000 })
-  const settingsText = settings.stdout || settings.stderr
-  const current = (
-    /WARP tunnel protocol:\s*(\w+)/i.exec(settingsText)?.[1] ??
-    /protocol:\s*(masque|wireguard)/i.exec(settingsText)?.[1] ??
-    'MASQUE'
-  ).toUpperCase()
-  const attempts = [current, current === 'MASQUE' ? 'WIREGUARD' : 'MASQUE']
-  const failures = []
-
-  for (const protocol of attempts) {
-    await warpRun(exe, ['mode', 'proxy'])
-    await warpRun(exe, ['proxy', 'port', String(proxyPort)])
-    await warpRun(exe, ['tunnel', 'protocol', 'set', protocol === 'WIREGUARD' ? 'WireGuard' : 'MASQUE'])
-    await warpRun(exe, ['connect'], { timeout: 30000 })
-    if (!(await waitWarpConnected(exe, 25))) {
-      failures.push(`${protocol}: warp-cli never reported Connected`)
-      continue
-    }
-    const verified = await warpProxyTrace(root, 20000)
-    if (verified.ok) return { ok: true, protocol, proxyPort, trace: verified }
-    failures.push(`${protocol}: connected but the proxy trace failed (${verified.error})`)
-  }
-
-  // Put the client back on the protocol it started with and leave it
-  // connected; a failed "fix" must not be the thing that breaks egress.
-  await warpRun(exe, ['tunnel', 'protocol', 'set', current === 'WIREGUARD' ? 'WireGuard' : 'MASQUE'])
-  await warpRun(exe, ['connect'], { timeout: 30000 })
-  throw new Error(`WARP proxy could not pass traffic (${failures.join('; ')}).`)
-}
-
-async function rotateWarp(root, caps, config) {
-  const exe = warpCliPath()
-  if (!exe) throw new Error(`warp-cli not found on this ${process.platform} host. Install Cloudflare WARP first.`)
-  const proxyPort = warpProxyPort()
-
-  let before = await warpProxyTrace(root)
-  if (!before.ok) before = (await fixWarp(root, caps, config)).trace
-
-  // A real hop means a new WARP registration. A protocol toggle keeps the
-  // same device identity and usually the same exit IP, which is the
-  // `103.157.93.211 -> 103.157.93.211` failure.
-  const attempts = []
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    await warpRun(exe, ['registration', 'delete'], { timeout: 30000 })
-    const created = await warpRun(exe, ['registration', 'new'], { timeout: 60000 })
-    if (!created.ok) {
-      attempts.push(`registration new failed: ${(created.stderr || created.stdout).trim().slice(0, 120)}`)
-      continue
-    }
-    await warpRun(exe, ['connect'], { timeout: 30000 })
-    if (!(await waitWarpConnected(exe, 25))) {
-      attempts.push('renewed registration did not connect')
-      continue
-    }
-    const after = await warpProxyTrace(root, 20000)
-    if (!after.ok) {
-      attempts.push(`renewed registration did not pass traffic: ${after.error}`)
-      continue
-    }
-    if (!before?.ip || after.ip !== before.ip) {
-      return { ok: true, protocol: 'registration', proxyPort, trace: after, renewed: true }
-    }
-    before = after
-    attempts.push(`registration hop returned the same exit IP ${after.ip}`)
-  }
-
-  // Sticky IP: try the other tunnel protocol once, then report honestly
-  // instead of claiming a hop that did not happen.
-  const settings = await warpRun(exe, ['settings'], { timeout: 5000 })
-  const current = /WARP tunnel protocol:\s*(\w+)/i.exec(settings.stdout || settings.stderr)?.[1] ?? 'MASQUE'
-  const next = /masque/i.test(current) ? 'WireGuard' : 'MASQUE'
-  await warpRun(exe, ['tunnel', 'protocol', 'set', next])
-  await warpRun(exe, ['connect'], { timeout: 30000 })
-  if (await waitWarpConnected(exe, 20)) {
-    const after = await warpProxyTrace(root, 15000)
-    if (after.ok) {
-      const sameIp = before?.ip === after.ip
-      return {
-        ok: true,
-        protocol: next,
-        proxyPort,
-        trace: after,
-        renewed: true,
-        sameIp,
-        note: sameIp ? `WARP identity renewed but exit IP ${after.ip} is sticky` : undefined,
-      }
-    }
-  }
-  throw new Error(`WARP did not produce a working hop (${attempts.join('; ')})`)
-}
-
 function readTail(file, max = 400) {
   try {
     return fs.readFileSync(file, 'utf8').trim().split(/\r?\n/).slice(-3).join(' | ').slice(-max)
@@ -1147,7 +1009,7 @@ async function rotateSsh(config, root) {
 
 async function rotateMethod(method, config, state, caps, root) {
   switch (method) {
-    case 'cloudflare-warp': return rotateWarp(root, caps, config)
+    case 'cloudflare-warp': throw new Error('WARP rotation is handled by the Arcode reset engine')
     case 'tor': return rotateTor(root)
     case 'wireguard': return rotateWireguard(config, root)
     case 'proxy-pool': return rotateProxyPool(config, root)
@@ -2401,6 +2263,8 @@ export async function main(argv = process.argv.slice(2)) {
           return
         }
         case '/egress/warp': {
+          // Read-only: WARP connect/disconnect/fix/rotate/mode changes are
+          // owned by the Arcode reset engine, never the bridge.
           const action = body.action ?? 'status'
           const exe = warpCliPath()
           let output = ''
@@ -2409,70 +2273,17 @@ export async function main(argv = process.argv.slice(2)) {
           if (!exe) {
             ok = false
             output = IS_WIN
-              ? 'warp-cli.exe not found. Use action "install" or install Cloudflare WARP manually.'
-              : 'warp-cli not found. Use action "install" or install cloudflare-warp from pkg.cloudflareclient.com.'
-            downloadUrl = WARP_INSTALL_URL
+              ? 'warp-cli.exe not found. Install Cloudflare WARP manually.'
+              : 'warp-cli not found. Install cloudflare-warp from pkg.cloudflareclient.com.'
           } else if (action === 'status') {
             const status = await warpRun(exe, ['status'], { timeout: 5000 })
             output = (status.stdout || status.stderr).trim()
           } else if (action === 'version') {
             const status = await warpRun(exe, ['--version'], { timeout: 5000 })
             output = (status.stdout || status.stderr).trim()
-          } else if (action === 'connect') {
-            const result = await warpRun(exe, ['connect'], { timeout: 30000 })
-            ok = result.ok
-            output = (result.stdout || result.stderr).trim()
-          } else if (action === 'disconnect') {
-            const result = await warpRun(exe, ['disconnect'])
-            ok = result.ok
-            output = (result.stdout || result.stderr).trim()
-          } else if (action === 'fix') {
-            const fixed = await fixWarp(root, caps, config)
-            output = `WARP connected via ${fixed.protocol}, ip=${fixed.trace.ip} colo=${fixed.trace.colo}`
-          } else if (action === 'install' || action === 'update') {
-            downloadUrl = WARP_INSTALL_URL
-            if (IS_WIN) {
-              output = action === 'update'
-                ? 'Updating Cloudflare One Client via winget...'
-                : 'Downloading the official Cloudflare WARP installer...'
-              const winget = pathLookup(['winget.exe'])
-              if (action === 'update' && winget) {
-                const up = await run(winget, ['upgrade', '--id', 'Cloudflare.Warp', '--silent', '--accept-package-agreements', '--accept-source-agreements'], { timeout: 180000 })
-                ok = up.ok
-                output = ((up.stdout || up.stderr) || output).trim()
-              } else {
-                const installer = path.join(os.tmpdir(), 'CloudflareWARP.exe')
-                const dl = await run(curlBinary(root), ['-L', '-sS', '-o', installer, WARP_DOWNLOAD_URL], { timeout: 60000 })
-                if (dl.ok && fs.existsSync(installer)) {
-                  const spawned = spawn(installer, [], { detached: true, windowsHide: true, stdio: 'ignore' })
-                  spawned.unref()
-                  output = 'Launched the official Cloudflare WARP installer.'
-                } else {
-                  ok = false
-                  output = 'Download failed; open the Cloudflare WARP download page manually.'
-                }
-              }
-            } else {
-              const isRoot = typeof process.getuid === 'function' && process.getuid() === 0
-              const apt = pathLookup(['apt-get'])
-              if (action === 'update' && isRoot && apt) {
-                const up = await run(apt, ['update'], { timeout: 120000 })
-                if (up.ok) {
-                  const ins = await run(apt, ['install', '-y', 'cloudflare-warp'], { timeout: 180000 })
-                  ok = ins.ok
-                  output = ((ins.stdout || ins.stderr) || 'cloudflare-warp updated').trim()
-                } else {
-                  ok = false
-                  output = ((up.stdout || up.stderr) || 'apt-get update failed').trim()
-                }
-              } else {
-                ok = false
-                output = 'Install or update cloudflare-warp as root: curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg | sudo gpg --dearmor -o /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg && echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ $(. /etc/os-release; echo $VERSION_CODENAME) main" | sudo tee /etc/apt/sources.list.d/cloudflare-client.list && sudo apt-get update && sudo apt-get install -y cloudflare-warp'
-              }
-            }
           } else {
             ok = false
-            output = `Unknown WARP action: ${action}`
+            output = 'WARP is managed by the Arcode reset engine (Reset limit / Auto-rotate).'
           }
           await refreshCapabilities(caps, root)
           persist()

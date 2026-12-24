@@ -32,6 +32,23 @@ application's own version scheme (see `app/VERSION`).
 
 ### Fixed
 
+- **Automatic limit reset engine.** The desktop main process now boots
+  `out/main/arcode-reset-engine.js` with the same flow as the Open Ghost
+  build: full-tunnel WARP identity hop (registration renewal first,
+  `warp=on` trace verification, restore-on-failure), automatic detection of
+  limit notices in the engine log, cleanup of limit-reached messages in
+  `drafts.sqlite` / `opencode-local.db` / `opencode.db` without deleting chat
+  history, resume queue + auto-continue after relaunch, IPv6 egress lane,
+  `service.json` mirror, firewall guard, autostart and legacy stack retirement.
+- **Reset limit / Auto-rotate toolbar.** New renderer `infinite-toolbar.js`
+  exposes manual Reset limit and Auto-rotate on the bottom-left; preload now
+  binds `rotateWarp`, `cleanLimits`, `setAuto`, `restartApp` and
+  `arcodeBackend` to the engine. Manual and automatic paths run the same
+  reset routine, with cooldown and retry on a failed hop.
+- **WARP ownership.** `packaging/egress-bridge.mjs` is read-only for WARP:
+  `/egress/rotate` and mutating `/egress/warp` actions are refused with the
+  engine ownership message, while status reads and `state.lastRotation`
+  feedback keep working.
 - **Reset Limit feedback (`state.lastRotation`).** The renderer polls
   `/_arcodeapp/egress` every 4.5s and plays the "Usage Limit Reset" toast (and
   opens the WARP prompt) when `state.lastRotation.id` changes, but the bridge

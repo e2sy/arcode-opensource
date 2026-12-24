@@ -8,11 +8,38 @@ in front of the engine, so every `/_arcodeapp/egress*` and
 CLI build's route prefix. Config and state live in `arcode-egress.json` beside
 `service.json`.
 
+## Reset engine and auto-continue
+
+WARP identity rotation is owned by the Electron main-process reset engine
+(`src/desktop/out/main/arcode-reset-engine.js`), matching the Open Ghost build.
+The egress bridge is read-only for WARP: it reports status and refuses
+rotations or mode/protocol/registration changes with an ownership message.
+
+The engine runs on startup and watches the engine log for
+`FreeUsageLimitError`, `provider.free-limit`, `go-upsell` and other quota
+notices. On a hit (or when the toolbar **Reset limit** button is pressed) it:
+
+1. Rotates WARP in full-tunnel mode: renews the registration (with
+   `registration new` / `register` fallback), retries with
+   `tunnel rotate-keys`, and only reports success when the Cloudflare trace
+   shows `warp=on` with a different, non-blacklisted exit IP. On failure it
+   reconnects WARP before returning the error.
+2. Scrubs limit-reached records from `drafts.sqlite` and the opencode
+   databases (error rows, `provider.free-limit` messages, pending events and
+   limit/upsell state) without deleting chat history.
+3. Queues the affected sessions, relaunches the app, and runs
+   `opencode-cli run --session <id> continue` for up to three chats.
+
+The bottom-left toolbar provides **Reset limit** and **Auto-rotate** and uses
+the same IPC routine as the log watcher. The IPv6 egress lane proxy listens on
+`127.0.0.1:31987` (falling back to `:31988`/`:31989`) and binds outbound
+sockets to WARP interface address.
+
 ## Methods
 
 | Method | Mechanism | Notes |
 | --- | --- | --- |
-| `cloudflare-warp` | Official Cloudflare WARP client | WireGuard-first, proxy-mode recovery, endpoint reset, registration renewal |
+| `cloudflare-warp` | Official Cloudflare WARP client | Owned by `arcode-reset-engine.js`: full-tunnel identity hop, `warp=on` verification, restore-on-failure. Bridge routes are read-only. |
 | `wireguard` | Bundled `wireproxy.exe` against user WireGuard profiles | Add configs in Shield -> Advanced -> WireGuard profiles |
 | `tor` | Bundled `tor.exe` with `SIGNAL NEWNYM` | SOCKS on `127.0.0.1:9150`, control on `9151` || `proxy-pool` | HTTP/SOCKS5 proxy list or harvested nodes | `autoHarvest` and `harvestSources` supported |
 | `cloudflare-worker` | User-supplied Worker URLs | Each Worker fetches `/cdn-cgi/trace` from its own egress |

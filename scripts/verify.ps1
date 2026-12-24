@@ -166,6 +166,30 @@ if (Test-Path -LiteralPath $cliExe) {
     Fail 'cannot check engine routes (opencode-cli.exe missing)'
 }
 
+Section 'Reset engine'
+$resetEngineSrc = Join-Path $Root 'src\desktop\out\main\arcode-reset-engine.js'
+$resetEngineApp = Join-Path $Root 'app\desktop-pkg\out\main\arcode-reset-engine.js'
+if ((Test-Path $resetEngineSrc) -and (Test-Path $resetEngineApp)) {
+    $engineText = [System.IO.File]::ReadAllText($resetEngineSrc)
+    $engineMarkers = @('function executeResetLimit()', 'function _arcRotateWarp()', 'function _arcAutoRestart()', 'function _arcAutoResume()', 'function _arcStuckRescue()', 'registration new', 'opencode:reset-limit', 'opencode-local.db')
+    $missingEngine = @($engineMarkers | Where-Object { -not $engineText.Contains($_) })
+    if ($missingEngine.Count -eq 0) { Pass 'reset engine carries the full reset flow' }
+    else { Fail ('reset engine missing: ' + ($missingEngine -join ', ')) }
+    if ($engineText.Contains("'mode', 'proxy'") -or $engineText.Contains("mode proxy")) { Fail 'reset engine switches WARP to proxy mode' }
+    else { Pass 'reset engine never sets WARP proxy mode' }
+    $h1 = (Get-FileHash $resetEngineSrc -Algorithm SHA256).Hash
+    $h2 = (Get-FileHash $resetEngineApp -Algorithm SHA256).Hash
+    if ($h1 -eq $h2) { Pass 'app and src reset engines are identical' }
+    else { Fail 'app and src reset engines differ; run scripts/build.ps1' }
+} else {
+    Fail 'reset engine missing (src or app)'
+}
+$bridgeText = [System.IO.File]::ReadAllText((Join-Path $Root 'packaging\egress-bridge.mjs'))
+    $bridgeMutators = @("warpRun(exe, ['mode'", "warpRun(exe, ['proxy'", "warpRun(exe, ['connect'", "warpRun(exe, ['disconnect'", "warpRun(exe, ['tunnel'", "warpRun(exe, ['registration'")
+    $bridgeHits = @($bridgeMutators | Where-Object { $bridgeText.Contains($_) })
+    if ($bridgeHits.Count -eq 0 -and $bridgeText.Contains('WARP is managed by the Arcode reset engine')) { Pass 'bridge WARP is read-only' }
+    else { Fail ('bridge WARP is not read-only: ' + ($bridgeHits -join ', ')) }
+
 Section 'Source tree parity'
 if ((Test-Path $appMain) -and (Test-Path $srcMain)) {
     $a = (Get-FileHash $appMain -Algorithm SHA256).Hash

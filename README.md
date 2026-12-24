@@ -47,6 +47,16 @@ readable, build reproducible.
 | Egress prefix | Hardcoded — 404 on mismatch | Self-healing `/_arcodeapp/*` fallback |
 | Platforms | Windows x64 | Windows x64 · Linux x64 & arm64 |
 
+### Automatic limit reset
+
+Arcode now ships the same hands-free reset stack as the Open Ghost build:
+
+- WARP full-tunnel identity rotation that verifies a real new exit IP (`warp=on`) before reporting success and restores WARP if every attempt fails.
+- Automatic detection of free-limit notices in the engine log and the UI (Auto-rotate), including retries after a failed hop.
+- Local cleanup of limit-reached messages in drafts and opencode databases without deleting chat history.
+- Auto-continue: affected chats are queued, reloaded after the app restarts, and continued automatically.
+- Bottom-left Reset limit / Auto-rotate toolbar, IPv6 egress lane, service.json mirror, firewall guard and autostart.
+
 ---
 
 ## Demo

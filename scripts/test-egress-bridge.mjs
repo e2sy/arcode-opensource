@@ -159,7 +159,7 @@ await fsp.writeFile(warpScript, [
   "if (args[0] === 'tunnel' && args[1] === 'protocol' && args[2] === 'set') { state.protocol = args[3].toUpperCase(); save(); process.exit(0) }",
   "if (cmd === 'connect') { state.connected = true; save(); process.exit(0) }",
   "if (cmd === 'disconnect') { state.connected = false; save(); process.exit(0) }",
-  "if (cmd === 'registration new') { state.identity += 1; fs.writeFileSync(ipFile, '203.0.113.' + (10 + state.identity)); save(); process.exit(0) }",
+  "if (cmd === 'registration new' || cmd === 'register') { state.identity += 1; fs.writeFileSync(ipFile, '203.0.113.' + (10 + state.identity)); save(); process.exit(0) }",
   "if (cmd === 'registration delete') { process.exit(0) }",
   "if (args[0] === 'mode' || args[0] === 'proxy') { process.exit(0) }",
   "process.exit(0)",
@@ -341,41 +341,31 @@ await check('fork prompt bodies are translated for the stock engine', async () =
   return 'retried with {prompt:{text,...}}'
 })
 
-await check('WARP rotation renews the registration instead of toggling protocol', async () => {
-  const rotate = async () => {
-    const response = await fetch(bridgeUrl + '/_arcodeapp/egress/rotate', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ method: 'cloudflare-warp' }),
-    })
-    assert(response.status === 200, `rotate status ${response.status}`)
-    return response.json()
-  }
-  const first = await rotate()
-  assert(first.ok === true, `first rotation failed: ${first.result?.detail}`)
-  const second = await rotate()
-  assert(second.ok === true, `second rotation failed: ${second.result?.detail}`)
-  assert(second.result.method === 'cloudflare-warp', `method ${second.result.method}`)
-  assert(second.result.fromIp && second.result.toIp, 'rotation did not report both IPs')
-  assert(second.result.fromIp !== second.result.toIp, `no hop: ${second.result.fromIp} -> ${second.result.toIp}`)
-  const calls = fs.readFileSync(warpCalls, 'utf8')
-  assert((calls.match(/registration new/g) ?? []).length >= 2, 'registration was not renewed')
-  assert(!/^disconnect$/m.test(calls), 'a working proxy was torn down')
-  const polled = await (await fetch(bridgeUrl + '/_arcodeapp/egress')).json()
-  assert(polled.state.lastRotation?.id === second.result.id, 'state.lastRotation id does not match the rotation result')
-  assert(polled.state.lastRotation?.ok === true, 'state.lastRotation not marked ok')
-
-  // A failed rotation must also advance lastRotation so the poll shows the error.
-  const failed = await (await fetch(bridgeUrl + '/_arcodeapp/egress/rotate', {
+await check('WARP is read-only in the bridge and rotation is owned by the reset engine', async () => {
+  const response = await fetch(bridgeUrl + '/_arcodeapp/egress/rotate', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ method: 'tor' }),
+    body: JSON.stringify({ method: 'cloudflare-warp' }),
+  })
+  assert(response.status === 200, `rotate status ${response.status}`)
+  const body = await response.json()
+  assert(body.ok === false, 'bridge claimed a WARP rotation')
+  assert(/Arcode reset engine/i.test(body.result?.detail ?? ''), `unexpected detail: ${body.result?.detail}`)
+  const polled = await (await fetch(bridgeUrl + '/_arcodeapp/egress')).json()
+  assert(polled.state.lastRotation?.id === body.result.id, 'state.lastRotation id does not match the refused result')
+  assert(polled.state.lastRotation?.ok === false, 'state.lastRotation not marked failed')
+
+  const warpCall = await (await fetch(bridgeUrl + '/_arcodeapp/egress/warp', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ action: 'connect' }),
   })).json()
-  assert(failed.ok === false, 'tor rotation unexpectedly succeeded')
-  const afterFail = await (await fetch(bridgeUrl + '/_arcodeapp/egress')).json()
-  assert(afterFail.state.lastRotation?.id === failed.result.id, 'state.lastRotation id does not match the failed result')
-  assert(afterFail.state.lastRotation?.ok === false, 'state.lastRotation not marked failed')
-  return `${second.result.fromIp} -> ${second.result.toIp} (lastRotation ok + failed)`
+  assert(warpCall.ok === false, 'bridge connect action was allowed')
+  assert(/Arcode reset engine/i.test(warpCall.output ?? ''), 'read-only WARP message missing')
+
+  const calls = fs.readFileSync(warpCalls, 'utf8')
+  assert(!/^(registration|tunnel|mode|connect|disconnect|proxy)( |$)/m.test(calls), 'bridge mutated WARP')
+  return body.result.detail
 })
 
 await check('unknown egress route returns structured error, not HTML 404', async () => {
