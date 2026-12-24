@@ -18,7 +18,9 @@
     "test:service-shim": "node scripts/test-service-shim.mjs",
     "verify:linux": "bash scripts/verify-linux.sh",
     "release:linux:archive": "bash scripts/package-release-linux.sh",
-    "install:linux": "bash installer/linux/install.sh"
+    "install:linux": "bash installer/linux/install.sh",
+    "backend": "node scripts/arcode-backend.mjs",
+    "backend:export": "node scripts/arcode-backend.mjs export"
   },
   "engines": {
     "node": ">=22"
