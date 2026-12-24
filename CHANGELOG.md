@@ -32,7 +32,13 @@ application's own version scheme (see `app/VERSION`).
 
 ### Fixed
 
-- **#19 — `Schema validation failed: Skill.ID`.** The stock engine answers
+- **Reset Limit feedback (`state.lastRotation`).** The renderer polls
+  `/_arcodeapp/egress` every 4.5s and plays the "Usage Limit Reset" toast (and
+  opens the WARP prompt) when `state.lastRotation.id` changes, but the bridge
+  never sent that field. Every rotation now records `state.lastRotation`
+  (`{id, ok, method, fromIp, toIp, colo, detail}`) on success and on failure,
+  so "Reset Limit Now" reports the hop or the error instead of going silent.
+- **#19 - `Schema validation failed: Skill.ID`.** The stock engine answers
   `/api/skill` with `{name, description, location, content}` while the
   renderer decodes `Skill.Info` (`id`, `path`, `description`, `content`,
   `autoinvoke`). The bridge now normalizes the payload before the renderer

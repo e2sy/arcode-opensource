@@ -361,7 +361,21 @@ await check('WARP rotation renews the registration instead of toggling protocol'
   const calls = fs.readFileSync(warpCalls, 'utf8')
   assert((calls.match(/registration new/g) ?? []).length >= 2, 'registration was not renewed')
   assert(!/^disconnect$/m.test(calls), 'a working proxy was torn down')
-  return `${second.result.fromIp} -> ${second.result.toIp}`
+  const polled = await (await fetch(bridgeUrl + '/_arcodeapp/egress')).json()
+  assert(polled.state.lastRotation?.id === second.result.id, 'state.lastRotation id does not match the rotation result')
+  assert(polled.state.lastRotation?.ok === true, 'state.lastRotation not marked ok')
+
+  // A failed rotation must also advance lastRotation so the poll shows the error.
+  const failed = await (await fetch(bridgeUrl + '/_arcodeapp/egress/rotate', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ method: 'tor' }),
+  })).json()
+  assert(failed.ok === false, 'tor rotation unexpectedly succeeded')
+  const afterFail = await (await fetch(bridgeUrl + '/_arcodeapp/egress')).json()
+  assert(afterFail.state.lastRotation?.id === failed.result.id, 'state.lastRotation id does not match the failed result')
+  assert(afterFail.state.lastRotation?.ok === false, 'state.lastRotation not marked failed')
+  return `${second.result.fromIp} -> ${second.result.toIp} (lastRotation ok + failed)`
 })
 
 await check('unknown egress route returns structured error, not HTML 404', async () => {

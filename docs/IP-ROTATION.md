@@ -24,7 +24,7 @@ CLI build's route prefix. Config and state live in `arcode-egress.json` beside
 
 All routes accept `GET` and `POST` JSON unless noted:
 
-- `/_arcodeapp/egress` — `config`, `state`, `capabilities`
+- `/_arcodeapp/egress` — `config`, `state`, `capabilities`; `state.lastRotation` carries `{id, ok, method, fromIp, toIp, colo, detail}` for the most recent rotation (success or failure) so the renderer's 4.5s poll can show the reset toast
 - `/_arcodeapp/egress/config` — update config; `{"probe":true}` refreshes IP
 - `/_arcodeapp/egress/probe` — trace current egress through active proxy
 - `/_arcodeapp/egress/rotate` — `{"method":"auto|cloudflare-warp|tor|..."}`

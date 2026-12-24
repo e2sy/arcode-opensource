@@ -248,6 +248,7 @@ function recordUsage(ledger, info, outcome) {
 function defaultState() {
   return {
     rotating: false,
+    lastRotation: null,
     currentIp: null,
     currentColo: null,
     currentCountry: null,
@@ -1172,6 +1173,9 @@ function recordRotation(state, config, result, method, fromIp) {
     ok: true,
   }
   state.history = [entry, ...(state.history ?? [])].slice(0, MAX_HISTORY)
+  // The renderer's 4.5s /_arcodeapp/egress poll plays the "Usage Limit Reset"
+  // toast (and opens the WARP prompt) when state.lastRotation.id changes.
+  state.lastRotation = entry
   state.rotationsLastHour = [...(state.rotationsLastHour ?? []).filter((t) => now - t < 3600000), now]
   if (result.trace?.ip && result.trace.ip !== fromIp && !state.burntIps.includes(result.trace.ip)) {
     state.burntIps = [...state.burntIps, result.trace.ip].slice(-MAX_BURNT)
@@ -2356,14 +2360,26 @@ export async function main(argv = process.argv.slice(2)) {
           }
           state.rotating = false
           if (!outcome) {
+            const failed = {
+              id: crypto.randomUUID(),
+              method: requested,
+              at: Date.now(),
+              fromIp: fromIp ?? state.currentIp ?? null,
+              toIp: null,
+              colo: '',
+              country: '',
+              detail: lastError || 'No rotation method succeeded',
+              ok: false,
+            }
             state.lastStatus = 'error'
             state.lastError = lastError
+            state.lastRotation = failed
             await flush()
             sendJson(res, 200, {
               ok: false,
               config,
               state,
-              result: { id: crypto.randomUUID(), method: requested, fromIp, toIp: null, detail: lastError || 'No rotation method succeeded' },
+              result: { id: failed.id, method: failed.method, fromIp: failed.fromIp, toIp: null, detail: failed.detail },
             })
             return
           }
