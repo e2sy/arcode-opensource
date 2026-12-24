@@ -25,7 +25,9 @@
 //   node packaging/egress-bridge.mjs --engine <path> --state <service.json>
 
 import http from 'node:http'
+import https from 'node:https'
 import net from 'node:net'
+import tls from 'node:tls'
 import fs from 'node:fs'
 import fsp from 'node:fs/promises'
 import path from 'node:path'
@@ -118,15 +120,239 @@ function defaultState() {
   }
 }
 
-function parseArgs(argv) {
-  const opts = {}
+export const CLI_PRESETS = {
+  opencode: {
+    name: 'opencode',
+    label: 'OpenCode',
+    mode: 'engine',
+    upstream: null,
+    auth: 'basic',
+    authHeader: 'authorization',
+    authUser: 'opencode',
+    envBaseUrl: 'OPENCODE_BASE_URL',
+    envApiKey: 'OPENCODE_API_KEY',
+  },
+  'claude-code': {
+    name: 'claude-code',
+    label: 'Claude Code (Anthropic)',
+    mode: 'upstream',
+    upstream: 'https://api.anthropic.com',
+    auth: 'x-api-key',
+    authHeader: 'x-api-key',
+    envBaseUrl: 'ANTHROPIC_BASE_URL',
+    envApiKey: 'ANTHROPIC_API_KEY',
+    extraEnv: { ANTHROPIC_AUTH_TOKEN: '$KEY' },
+  },
+  codex: {
+    name: 'codex',
+    label: 'Codex / OpenAI',
+    mode: 'upstream',
+    upstream: 'https://api.openai.com',
+    auth: 'bearer',
+    authHeader: 'authorization',
+    envBaseUrl: 'OPENAI_BASE_URL',
+    envApiKey: 'OPENAI_API_KEY',
+  },
+  gemini: {
+    name: 'gemini',
+    label: 'Gemini CLI',
+    mode: 'upstream',
+    upstream: 'https://generativelanguage.googleapis.com',
+    auth: 'header',
+    authHeader: 'x-goog-api-key',
+    envBaseUrl: 'GOOGLE_GEMINI_BASE_URL',
+    envApiKey: 'GEMINI_API_KEY',
+  },
+  openrouter: {
+    name: 'openrouter',
+    label: 'OpenRouter',
+    mode: 'upstream',
+    upstream: 'https://openrouter.ai/api',
+    auth: 'bearer',
+    authHeader: 'authorization',
+    envBaseUrl: 'OPENAI_BASE_URL',
+    envApiKey: 'OPENAI_API_KEY',
+  },
+  custom: {
+    name: 'custom',
+    label: 'Custom Upstream',
+    mode: 'upstream',
+    upstream: null,
+    auth: 'bearer',
+    authHeader: 'authorization',
+    envBaseUrl: 'OPENAI_BASE_URL',
+    envApiKey: 'OPENAI_API_KEY',
+  },
+}
+
+const VALUE_FLAGS = new Map([
+  ['--engine', 'engine'],
+  ['--engine-args', 'engineArgs'],
+  ['--state', 'state'],
+  ['--port', 'port'],
+  ['--host', 'host'],
+  ['--config', 'config'],
+  ['--profile', 'profile'],
+  ['--preset', 'preset'],
+  ['--upstream', 'upstream'],
+  ['--api-key', 'apiKey'],
+  ['--auth', 'auth'],
+  ['--auth-header', 'authHeader'],
+  ['--auth-user', 'authUser'],
+  ['--server-key', 'serverKey'],
+])
+
+export function parseArgs(argv) {
+  const opts = { headers: {} }
   for (let i = 0; i < argv.length; i += 1) {
     const flag = argv[i]
-    if (flag === '--engine' || flag === '--state' || flag === '--port' || flag === '--host') {
-      opts[flag.slice(2)] = argv[++i]
+    if (VALUE_FLAGS.has(flag)) {
+      opts[VALUE_FLAGS.get(flag)] = argv[++i]
+    } else if (flag === '--header' && argv[i + 1]) {
+      const raw = argv[++i]
+      const sep = raw.indexOf(':')
+      if (sep > 0) {
+        opts.headers[raw.slice(0, sep).trim()] = raw.slice(sep + 1).trim()
+      }
+    } else if (flag === '--no-lock') {
+      opts.noLock = true
     }
   }
   return opts
+}
+
+function resolveEnvValue(value) {
+  if (typeof value !== 'string') return value
+  const match = /^\$([A-Za-z_][A-Za-z0-9_]*)$/.exec(value.trim())
+  if (!match) return value
+  return process.env[match[1]] ?? ''
+}
+
+function normalizeHeadersMap(headers) {
+  const out = {}
+  if (!headers || typeof headers !== 'object') return out
+  for (const [k, v] of Object.entries(headers)) {
+    if (!k) continue
+    const resolved = resolveEnvValue(String(v ?? ''))
+    if (resolved) out[k.toLowerCase()] = resolved
+  }
+  return out
+}
+
+function parseEngineArgs(raw) {
+  if (!raw) return null
+  if (Array.isArray(raw)) return raw.map(String)
+  const trimmed = String(raw).trim()
+  if (!trimmed) return null
+  if (trimmed.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(trimmed)
+      if (Array.isArray(parsed)) return parsed.map(String)
+    } catch {}
+  }
+  return trimmed.split(/\s+/).filter(Boolean)
+}
+
+function buildAuthHeader(profile) {
+  const apiKey = resolveEnvValue(profile.apiKey ?? '')
+  if (!apiKey) return null
+  const auth = String(profile.auth ?? 'bearer').toLowerCase()
+  if (auth === 'none') return null
+  if (auth === 'x-api-key') return { name: 'x-api-key', value: apiKey }
+  if (auth === 'basic') {
+    const user = profile.authUser ?? 'opencode'
+    return {
+      name: 'authorization',
+      value: 'Basic ' + Buffer.from(`${user}:${apiKey}`, 'utf8').toString('base64'),
+    }
+  }
+  if (auth === 'header') {
+    const name = String(profile.authHeader ?? 'x-api-key').toLowerCase()
+    return { name, value: apiKey }
+  }
+  return { name: 'authorization', value: `Bearer ${apiKey}` }
+}
+
+function resolveProfile(rawProfile, fallbackName) {
+  const presetName = rawProfile.preset ?? (CLI_PRESETS[fallbackName] ? fallbackName : null)
+  const preset = presetName ? CLI_PRESETS[presetName] : null
+  const upstream = rawProfile.upstream ?? preset?.upstream ?? null
+  const auth = rawProfile.auth ?? preset?.auth ?? 'bearer'
+  const authHeader = rawProfile.authHeader ?? preset?.authHeader ?? 'authorization'
+  const authUser = rawProfile.authUser ?? preset?.authUser ?? 'opencode'
+  const apiKey = resolveEnvValue(rawProfile.apiKey ?? '')
+  const headers = normalizeHeadersMap(rawProfile.headers)
+  const engine = rawProfile.engine ?? null
+  const engineArgs = parseEngineArgs(rawProfile.engineArgs)
+  return {
+    name: rawProfile.name ?? fallbackName ?? presetName ?? 'default',
+    preset: presetName,
+    mode: engine ? 'engine' : (upstream ? 'upstream' : (preset?.mode ?? 'engine')),
+    upstream: upstream ? upstream.replace(/\/+$/, '') : null,
+    apiKey,
+    auth,
+    authHeader,
+    authUser,
+    headers,
+    engine,
+    engineArgs,
+  }
+}
+
+export function resolveBackendRuntime(opts) {
+  let fileCfg = {}
+  const configFile = opts.config ?? process.env.ARCODE_BACKEND_CONFIG
+  if (configFile) {
+    fileCfg = JSON.parse(fs.readFileSync(configFile, 'utf8'))
+  }
+  const host = opts.host ?? process.env.ARCODE_BACKEND_HOST ?? fileCfg.host ?? '127.0.0.1'
+  const port = opts.port ?? process.env.ARCODE_BACKEND_PORT ?? fileCfg.port ?? 0
+  const serverKey = resolveEnvValue(opts.serverKey ?? process.env.ARCODE_BACKEND_SERVER_KEY ?? fileCfg.serverKey ?? '')
+  const noLock = Boolean(opts.noLock || process.env.ARCODE_BACKEND_NO_LOCK === '1' || fileCfg.noLock)
+
+  const profiles = {}
+  if (fileCfg.profiles && typeof fileCfg.profiles === 'object') {
+    for (const [name, entry] of Object.entries(fileCfg.profiles)) {
+      if (entry && typeof entry === 'object') {
+        profiles[name] = resolveProfile({ ...entry, name }, name)
+      }
+    }
+  }
+
+  const activeName = opts.profile ?? process.env.ARCODE_BACKEND_PROFILE ?? fileCfg.defaultProfile ?? opts.preset ?? process.env.ARCODE_BACKEND_PRESET ?? 'default'
+  const baseProfile = profiles[activeName] ?? {}
+  const mergedRaw = {
+    ...baseProfile,
+    name: activeName,
+    preset: opts.preset ?? process.env.ARCODE_BACKEND_PRESET ?? baseProfile.preset,
+    upstream: opts.upstream ?? process.env.ARCODE_BACKEND_UPSTREAM ?? baseProfile.upstream,
+    apiKey: opts.apiKey ?? process.env.ARCODE_BACKEND_API_KEY ?? baseProfile.apiKey,
+    auth: opts.auth ?? process.env.ARCODE_BACKEND_AUTH ?? baseProfile.auth,
+    authHeader: opts.authHeader ?? process.env.ARCODE_BACKEND_AUTH_HEADER ?? baseProfile.authHeader,
+    authUser: opts.authUser ?? process.env.ARCODE_BACKEND_AUTH_USER ?? baseProfile.authUser,
+    engine: opts.engine ?? process.env.ARCODE_BACKEND_ENGINE ?? baseProfile.engine,
+    engineArgs: opts.engineArgs ?? process.env.ARCODE_BACKEND_ENGINE_ARGS ?? baseProfile.engineArgs,
+    headers: { ...(baseProfile.headers ?? {}), ...(opts.headers ?? {}) },
+  }
+  const activeProfile = resolveProfile(mergedRaw, activeName)
+  if (activeProfile.upstream) {
+    profiles[activeProfile.name] = activeProfile
+  }
+
+  const defaultState = activeProfile.mode === 'upstream'
+    ? path.join(os.homedir(), '.local', 'state', 'arcode-backend', 'service.json')
+    : path.join(os.homedir(), '.local', 'state', 'opencode', 'service.json')
+  const stateFile = opts.state ?? process.env.ARCODE_BACKEND_STATE ?? fileCfg.state ?? defaultState
+
+  return {
+    host,
+    port: Number(port ?? 0),
+    serverKey,
+    noLock: noLock || (activeProfile.mode === 'upstream' && !opts.state && !process.env.ARCODE_BACKEND_STATE && !fileCfg.state),
+    stateFile,
+    activeProfile,
+    profiles,
+  }
 }
 
 function repoRoot() {
@@ -635,6 +861,7 @@ function wireproxyConfig(profileText, listenPort) {
 }
 
 let wireproxyChild = null
+let activeWireproxyPort = null
 async function rotateWireguard(config, root, startPort = 9080) {
   const exe = wireproxyPath(root)
   if (!fs.existsSync(exe)) throw new Error(`wireproxy not found (looked for ${exe}). Restore app/deps/wireproxy or add wireproxy to PATH.`)
@@ -667,6 +894,7 @@ async function rotateWireguard(config, root, startPort = 9080) {
   }
   if (!verified?.ok) throw new Error('WireGuard tunnel did not pass traffic: ' + (verified?.error ?? 'SOCKS port closed'))
   config.activeWireguardIndex = nextIndex
+  activeWireproxyPort = proxyPort
   return { ok: true, trace: verified, socksPort: proxyPort, profile: profile.name ?? profile.id }
 }
 
@@ -736,6 +964,7 @@ async function rotateWorker(config, root) {
 }
 
 let sshChild = null
+let activeSshPort = null
 async function rotateSsh(config, root) {
   const ssh = pathLookup([`ssh${EXE}`, 'ssh'])
   if (!ssh) throw new Error('ssh not found on PATH')
@@ -767,6 +996,7 @@ async function rotateSsh(config, root) {
   }
   if (!verified?.ok) throw new Error('SSH dynamic tunnel did not pass traffic: ' + (verified?.error ?? 'port closed'))
   config.activeSshIndex = index
+  activeSshPort = port
   return { ok: true, trace: verified, socksPort: port, host: tunnel.host }
 }
 
@@ -818,9 +1048,306 @@ function recordRotation(state, config, result, method, fromIp) {
 function ensureBridgeRoutes(req) {
   const url = new URL(req.url, 'http://127.0.0.1')
   const pathname = url.pathname
-  return /^\/_(arcodeapp|olliecode)\/egress(?:\/|$)/.test(pathname)
-    ? pathname.replace(/^\/_(?:arcodeapp|olliecode)(?=\/egress)/, '')
-    : null
+  if (/^\/_(arcodeapp|olliecode)\/egress(?:\/|$)/.test(pathname)) {
+    return pathname.replace(/^\/_(?:arcodeapp|olliecode)(?=\/egress)/, '')
+  }
+  if (/^\/egress(?:\/|$)/.test(pathname)) {
+    return pathname
+  }
+  return null
+}
+
+function timingSafeMatch(a, b) {
+  const bufA = Buffer.from(String(a ?? ''), 'utf8')
+  const bufB = Buffer.from(String(b ?? ''), 'utf8')
+  if (bufA.length !== bufB.length) return false
+  return crypto.timingSafeEqual(bufA, bufB)
+}
+
+function extractInboundKey(req) {
+  const direct = req.headers['x-arcode-key'] ?? req.headers['x-api-key'] ?? req.headers['x-goog-api-key']
+  if (typeof direct === 'string' && direct.trim()) return direct.trim()
+  const auth = req.headers.authorization
+  if (typeof auth === 'string') {
+    const bearer = /^Bearer\s+(.+)$/i.exec(auth.trim())
+    if (bearer) return bearer[1].trim()
+    const basic = /^Basic\s+(.+)$/i.exec(auth.trim())
+    if (basic) {
+      const decoded = Buffer.from(basic[1].trim(), 'base64').toString('utf8')
+      const idx = decoded.indexOf(':')
+      return idx >= 0 ? decoded.slice(idx + 1) : decoded
+    }
+  }
+  return ''
+}
+
+function isAuthorized(req, serverKey) {
+  if (!serverKey) return true
+  const supplied = extractInboundKey(req)
+  if (!supplied) return false
+  return timingSafeMatch(supplied, serverKey)
+}
+
+function activeEgressProxyUrl(config, caps) {
+  if (!config?.enabled || config.activeMethod === 'direct') return null
+  const method = config.activeMethod ?? 'auto'
+  const pickProxyPool = () => {
+    const enabled = (config.proxies ?? []).filter((p) => p.enabled !== false && p.url)
+    if (!enabled.length) return null
+    const idx = Number(config.activeProxyIndex ?? 0) % enabled.length
+    return enabled[idx]?.url ?? null
+  }
+  if (method === 'wireguard') {
+    return activeWireproxyPort ? `socks5h://127.0.0.1:${activeWireproxyPort}` : null
+  }
+  if (method === 'ssh-tunnel') {
+    return activeSshPort ? `socks5h://127.0.0.1:${activeSshPort}` : null
+  }
+  if (method === 'proxy-pool') return pickProxyPool()
+  if (method === 'tor') {
+    return caps?.torPortOpen && caps.activeTorPort ? `socks5h://127.0.0.1:${caps.activeTorPort}` : null
+  }
+  if (method === 'cloudflare-warp') {
+    return caps?.warpConnected && caps?.warpProxyOpen ? `socks5h://127.0.0.1:${warpProxyPort()}` : null
+  }
+  if (activeWireproxyPort) return `socks5h://127.0.0.1:${activeWireproxyPort}`
+  if (activeSshPort) return `socks5h://127.0.0.1:${activeSshPort}`
+  if (caps?.warpConnected && caps?.warpProxyOpen) return `socks5h://127.0.0.1:${warpProxyPort()}`
+  if (caps?.torPortOpen && caps.activeTorPort) return `socks5h://127.0.0.1:${caps.activeTorPort}`
+  return pickProxyPool()
+}
+
+function connectViaSocks5(proxyUrl, targetHost, targetPort) {
+  return new Promise((resolve, reject) => {
+    const proxy = new URL(proxyUrl)
+    const socket = net.connect(Number(proxy.port || 1080), proxy.hostname)
+    const fail = (err) => {
+      socket.destroy()
+      reject(err)
+    }
+    socket.once('error', fail)
+    const hasAuth = Boolean(proxy.username || proxy.password)
+    socket.once('connect', () => {
+      socket.write(hasAuth ? Buffer.from([0x05, 0x02, 0x00, 0x02]) : Buffer.from([0x05, 0x01, 0x00]))
+    })
+    let stage = 'greeting'
+    let buf = Buffer.alloc(0)
+    const sendConnect = () => {
+      const hostBuf = Buffer.from(targetHost, 'utf8')
+      const req = Buffer.alloc(7 + hostBuf.length)
+      req[0] = 0x05
+      req[1] = 0x01
+      req[2] = 0x00
+      req[3] = 0x03
+      req[4] = hostBuf.length
+      hostBuf.copy(req, 5)
+      req.writeUInt16BE(targetPort, 5 + hostBuf.length)
+      stage = 'connect'
+      socket.write(req)
+    }
+    const onData = (chunk) => {
+      buf = Buffer.concat([buf, chunk])
+      if (stage === 'greeting') {
+        if (buf.length < 2) return
+        const [ver, method] = buf
+        buf = buf.subarray(2)
+        if (ver !== 0x05 || method === 0xff) {
+          fail(new Error('SOCKS5 handshake rejected'))
+          return
+        }
+        if (method === 0x02) {
+          const u = Buffer.from(decodeURIComponent(proxy.username), 'utf8')
+          const p = Buffer.from(decodeURIComponent(proxy.password), 'utf8')
+          const authBuf = Buffer.alloc(3 + u.length + p.length)
+          authBuf[0] = 0x01
+          authBuf[1] = u.length
+          u.copy(authBuf, 2)
+          authBuf[2 + u.length] = p.length
+          p.copy(authBuf, 3 + u.length)
+          stage = 'auth'
+          socket.write(authBuf)
+        } else {
+          sendConnect()
+        }
+      }
+      if (stage === 'auth') {
+        if (buf.length < 2) return
+        const status = buf[1]
+        buf = buf.subarray(2)
+        if (status !== 0x00) {
+          fail(new Error('SOCKS5 authentication failed'))
+          return
+        }
+        sendConnect()
+      }
+      if (stage === 'connect') {
+        if (buf.length < 4) return
+        const rep = buf[1]
+        const atyp = buf[3]
+        let needed = 0
+        if (atyp === 0x01) needed = 10
+        else if (atyp === 0x04) needed = 22
+        else if (atyp === 0x03) {
+          if (buf.length < 5) return
+          needed = 7 + buf[4]
+        } else {
+          fail(new Error('SOCKS5 unsupported address type'))
+          return
+        }
+        if (buf.length < needed) return
+        if (rep !== 0x00) {
+          fail(new Error(`SOCKS5 connect failed with code ${rep}`))
+          return
+        }
+        socket.off('data', onData)
+        socket.off('error', fail)
+        const leftover = buf.subarray(needed)
+        if (leftover.length) socket.unshift(leftover)
+        resolve(socket)
+      }
+    }
+    socket.on('data', onData)
+  })
+}
+
+function connectViaHttpProxy(proxyUrl, targetHost, targetPort) {
+  return new Promise((resolve, reject) => {
+    const proxy = new URL(proxyUrl)
+    const isHttpsProxy = proxy.protocol === 'https:'
+    const port = Number(proxy.port || (isHttpsProxy ? 443 : 8080))
+    const socket = isHttpsProxy
+      ? tls.connect({ host: proxy.hostname, port, servername: proxy.hostname })
+      : net.connect(port, proxy.hostname)
+    const fail = (err) => {
+      socket.destroy()
+      reject(err)
+    }
+    socket.once('error', fail)
+    socket.once(isHttpsProxy ? 'secureConnect' : 'connect', () => {
+      const lines = [
+        `CONNECT ${targetHost}:${targetPort} HTTP/1.1`,
+        `Host: ${targetHost}:${targetPort}`,
+      ]
+      if (proxy.username || proxy.password) {
+        const creds = Buffer.from(`${decodeURIComponent(proxy.username)}:${decodeURIComponent(proxy.password)}`, 'utf8').toString('base64')
+        lines.push(`Proxy-Authorization: Basic ${creds}`)
+      }
+      lines.push('', '')
+      socket.write(lines.join('\r\n'))
+    })
+    let buf = Buffer.alloc(0)
+    const onData = (chunk) => {
+      buf = Buffer.concat([buf, chunk])
+      const endIdx = buf.indexOf('\r\n\r\n')
+      if (endIdx === -1) return
+      const head = buf.subarray(0, endIdx).toString('latin1')
+      const statusMatch = /^HTTP\/1\.[01]\s+(\d{3})/.exec(head)
+      if (!statusMatch || Number(statusMatch[1]) !== 200) {
+        fail(new Error(`HTTP proxy CONNECT failed: ${head.split('\r\n')[0]}`))
+        return
+      }
+      socket.off('data', onData)
+      socket.off('error', fail)
+      const leftover = buf.subarray(endIdx + 4)
+      if (leftover.length) socket.unshift(leftover)
+      resolve(socket)
+    }
+    socket.on('data', onData)
+  })
+}
+
+function makeProxiedConnection(proxyUrl, target) {
+  const isHttps = target.protocol === 'https:'
+  const targetPort = Number(target.port || (isHttps ? 443 : 80))
+  const isSocks = /^socks5h?:/i.test(proxyUrl)
+  return (_options, callback) => {
+    const connector = isSocks
+      ? connectViaSocks5(proxyUrl, target.hostname, targetPort)
+      : connectViaHttpProxy(proxyUrl, target.hostname, targetPort)
+    connector
+      .then((tunnel) => {
+        if (isHttps) {
+          const tlsSocket = tls.connect({ socket: tunnel, servername: target.hostname })
+          callback(null, tlsSocket)
+        } else {
+          callback(null, tunnel)
+        }
+      })
+      .catch((err) => callback(err))
+  }
+}
+
+function joinUpstreamUrl(baseUrl, incomingUrl, stripPrefix = '') {
+  const base = new URL(baseUrl)
+  const parsedIncoming = new URL(incomingUrl, 'http://127.0.0.1')
+  let relPath = parsedIncoming.pathname
+  if (stripPrefix && relPath.startsWith(stripPrefix)) {
+    relPath = relPath.slice(stripPrefix.length) || '/'
+  }
+  const basePath = base.pathname.replace(/\/+$/, '')
+  const joinedPath = basePath + (relPath.startsWith('/') ? relPath : '/' + relPath)
+  const target = new URL(base.origin)
+  target.pathname = joinedPath
+  target.search = parsedIncoming.search
+  return target
+}
+
+function proxyToUpstream(req, res, profile, egressProxyUrl, stripPrefix = '', serverKey = '') {
+  const target = joinUpstreamUrl(profile.upstream, req.url, stripPrefix)
+  const headers = { ...req.headers }
+  for (const hop of [
+    'host',
+    'connection',
+    'keep-alive',
+    'proxy-authenticate',
+    'proxy-authorization',
+    'te',
+    'trailer',
+    'upgrade',
+    'x-arcode-key',
+  ]) {
+    delete headers[hop]
+  }
+  headers.host = target.host
+  for (const [k, v] of Object.entries(profile.headers ?? {})) {
+    headers[k] = v
+  }
+  const auth = buildAuthHeader(profile)
+  if (auth) {
+    if (serverKey) {
+      delete headers.authorization
+      delete headers['x-api-key']
+      delete headers['x-goog-api-key']
+    }
+    headers[auth.name] = auth.value
+  }
+  const isHttps = target.protocol === 'https:'
+  const client = isHttps ? https : http
+  const reqOpts = {
+    protocol: target.protocol,
+    hostname: target.hostname,
+    port: target.port || (isHttps ? 443 : 80),
+    path: target.pathname + target.search,
+    method: req.method,
+    headers,
+  }
+  if (egressProxyUrl) {
+    reqOpts.agent = false
+    reqOpts.createConnection = makeProxiedConnection(egressProxyUrl, target)
+  }
+  const forwarded = client.request(reqOpts, (upstream) => {
+    const outHeaders = { ...upstream.headers }
+    delete outHeaders['transfer-encoding']
+    delete outHeaders.connection
+    res.writeHead(upstream.statusCode ?? 502, outHeaders)
+    upstream.pipe(res)
+  })
+  forwarded.once('error', (err) => {
+    if (!res.headersSent) sendJson(res, 502, { error: `Upstream unreachable: ${err.message}` })
+    else res.end()
+  })
+  req.once('aborted', () => forwarded.destroy())
+  req.pipe(forwarded)
 }
 
 function sendJson(res, status, body) {
@@ -1258,13 +1785,23 @@ function proxyToEngine(req, res, upstreamUrl, body, authHeader) {
   forwarded.end()
 }
 
-function startEngine(opts) {
+function startEngine(opts, egressProxyUrl = null) {
   const engine = opts.engine
   if (!engine) throw new Error('Missing --engine')
-  const args = ['serve', '--hostname', '127.0.0.1', '--port', '0']
+  const args = opts.engineArgs?.length ? opts.engineArgs : ['serve', '--hostname', '127.0.0.1', '--port', '0']
   const env = { ...process.env }
   delete env.OPENCODE_SERVER_PASSWORD
   delete env.OPENCODE_SERVER_USERNAME
+  if (egressProxyUrl) {
+    env.HTTP_PROXY = egressProxyUrl
+    env.HTTPS_PROXY = egressProxyUrl
+    env.ALL_PROXY = egressProxyUrl
+    env.http_proxy = egressProxyUrl
+    env.https_proxy = egressProxyUrl
+    env.all_proxy = egressProxyUrl
+    env.NO_PROXY = env.NO_PROXY || '127.0.0.1,localhost,::1'
+    env.no_proxy = env.no_proxy || '127.0.0.1,localhost,::1'
+  }
   // Windows .cmd/.bat launchers require cmd.exe; Node rejects them with EINVAL
   // when spawned directly.
   const isBatch = IS_WIN && /\.(cmd|bat)$/i.test(engine)
@@ -1346,16 +1883,20 @@ function releaseBridgeLock(lockFile) {
 
 export async function main(argv = process.argv.slice(2)) {
   const opts = parseArgs(argv)
+  const runtime = resolveBackendRuntime(opts)
   const root = repoRoot()
-  const stateFile = opts.state ?? path.join(os.homedir(), '.local', 'state', 'opencode', 'service.json')
+  const stateFile = runtime.stateFile
   const file = configPath(stateFile)
 
-  const lock = await claimBridgeLock(stateFile)
-  if (lock.reuse) {
-    // Another bridge already serves this state file: print its URL and exit,
-    // so the caller adopts the running instance instead of spawning an engine.
-    console.log(`${BRIDGE_MARKER} listening on ${lock.reuse.url} (reused pid ${lock.reuse.pid})`)
-    process.exit(0)
+  let lock = { reuse: null, lockFile: null }
+  if (!runtime.noLock) {
+    lock = await claimBridgeLock(stateFile)
+    if (lock.reuse) {
+      console.log(`${BRIDGE_MARKER} listening on ${lock.reuse.url} (reused pid ${lock.reuse.pid})`)
+      process.exit(0)
+    }
+  } else {
+    await fsp.mkdir(path.dirname(file), { recursive: true })
   }
 
   let saved = {}
@@ -1379,11 +1920,20 @@ export async function main(argv = process.argv.slice(2)) {
     await writeNow()
   }
 
-  const proc = startEngine(opts)
-  const engineInfo = await waitEngineUrl(proc)
-  const upstreamUrl = engineInfo.url
-  const upstreamAuth = engineBasicAuth(engineInfo.password)
   const caps = await refreshCapabilities(capabilities(root), root)
+  const isUpstreamMode = runtime.activeProfile.mode === 'upstream'
+  let proc = null
+  let upstreamUrl = runtime.activeProfile.upstream
+  let upstreamAuth = null
+  if (!isUpstreamMode) {
+    const initialProxy = activeEgressProxyUrl(config, caps)
+    proc = startEngine({ ...opts, engine: runtime.activeProfile.engine ?? opts.engine, engineArgs: runtime.activeProfile.engineArgs }, initialProxy)
+    const engineInfo = await waitEngineUrl(proc)
+    upstreamUrl = engineInfo.url
+    upstreamAuth = engineBasicAuth(engineInfo.password)
+  } else if (!upstreamUrl) {
+    throw new Error('Missing --upstream or --engine')
+  }
   if (caps.warpConnected) {
     const curl = curlBinary(root)
     const warpPort = warpProxyPort()
@@ -1656,7 +2206,78 @@ export async function main(argv = process.argv.slice(2)) {
   }
 
   const server = http.createServer((req, res) => {
+    const parsedReqUrl = new URL(req.url, 'http://127.0.0.1')
+    const pathname = parsedReqUrl.pathname
     const route = ensureBridgeRoutes(req)
+
+    if (req.method === 'OPTIONS' && (route || pathname === '/health')) {
+      res.writeHead(204, {
+        'access-control-allow-origin': '*',
+        'access-control-allow-headers': '*',
+        'access-control-allow-methods': 'GET, POST, PATCH, PUT, DELETE, OPTIONS',
+      })
+      res.end()
+      return
+    }
+
+    if (pathname === '/health' && req.method === 'GET') {
+      if (runtime.serverKey && !isAuthorized(req, runtime.serverKey)) {
+        sendJson(res, 200, { ok: true, authRequired: true })
+        return
+      }
+      sendJson(res, 200, {
+        ok: true,
+        mode: runtime.activeProfile.mode,
+        profile: runtime.activeProfile.name,
+        upstream: upstreamUrl,
+        profiles: Object.keys(runtime.profiles),
+        egress: {
+          ip: state.currentIp,
+          colo: state.currentColo,
+          country: state.currentCountry,
+          status: state.lastStatus,
+          proxy: activeEgressProxyUrl(config, caps),
+        },
+      })
+      return
+    }
+
+    if (!isAuthorized(req, runtime.serverKey)) {
+      sendJson(res, 401, { error: 'Unauthorized' })
+      return
+    }
+
+    if (route) {
+      const chunks = []
+      let size = 0
+      req.on('data', (chunk) => {
+        size += chunk.length
+        if (size <= 1024 * 1024) chunks.push(chunk)
+      })
+      req.on('end', () => {
+        const bodyBuffer = chunks.length ? Buffer.concat(chunks) : null
+        handleEgress(req, res, route, parseBody(bodyBuffer)).catch((err) => sendJson(res, 500, { error: err.message }))
+      })
+      return
+    }
+
+    const prefixMatch = /^\/p\/([^/]+)(\/.*|$)/.exec(pathname)
+    if (prefixMatch) {
+      const targetName = decodeURIComponent(prefixMatch[1])
+      const targetProfile = runtime.profiles[targetName]
+      if (!targetProfile || !targetProfile.upstream) {
+        sendJson(res, 404, { error: `Unknown profile: ${targetName}` })
+        return
+      }
+      proxyToUpstream(req, res, targetProfile, activeEgressProxyUrl(config, caps), `/p/${prefixMatch[1]}`, runtime.serverKey)
+      return
+    }
+
+    if (isUpstreamMode) {
+      proxyToUpstream(req, res, runtime.activeProfile, activeEgressProxyUrl(config, caps), '', runtime.serverKey)
+      return
+    }
+
     const chunks = []
     let size = 0
     req.on('data', (chunk) => {
@@ -1665,18 +2286,17 @@ export async function main(argv = process.argv.slice(2)) {
     })
     req.on('end', () => {
       const bodyBuffer = chunks.length ? Buffer.concat(chunks) : null
-      if (route) {
-        handleEgress(req, res, route, parseBody(bodyBuffer)).catch((err) => sendJson(res, 500, { error: err.message }))
-      } else {
-        proxyToEngine(req, res, upstreamUrl, bodyBuffer, upstreamAuth)
-      }
+      proxyToEngine(req, res, upstreamUrl, bodyBuffer, upstreamAuth)
     })
   })
 
-  server.listen(Number(opts.port ?? 0), opts.host ?? '127.0.0.1', () => {
+  server.listen(runtime.port, runtime.host, () => {
     const { port } = server.address()
-    const url = `http://127.0.0.1:${port}`
-    fsp.writeFile(lock.lockFile, JSON.stringify({ pid: process.pid, url, enginePid: proc.child.pid, startedAt: Date.now() }), 'utf8').catch(() => {})
+    const displayHost = runtime.host === '0.0.0.0' ? '127.0.0.1' : runtime.host
+    const url = `http://${displayHost}:${port}`
+    if (lock.lockFile) {
+      fsp.writeFile(lock.lockFile, JSON.stringify({ pid: process.pid, url, enginePid: proc?.child?.pid ?? null, startedAt: Date.now() }), 'utf8').catch(() => {})
+    }
     console.log(`${BRIDGE_MARKER} listening on ${url}`)
   })
 
@@ -1695,18 +2315,18 @@ export async function main(argv = process.argv.slice(2)) {
     if (stopping) return
     stopping = true
     server.close()
-    stopChild(proc.child)
+    stopChild(proc?.child)
     stopChild(wireproxyChild)
     stopChild(sshChild)
-    releaseBridgeLock(lock.lockFile)
+    if (lock.lockFile) releaseBridgeLock(lock.lockFile)
     setTimeout(() => process.exit(0), 300).unref()
   }
   process.on('SIGTERM', shutdown)
   process.on('SIGINT', shutdown)
-  process.on('exit', () => releaseBridgeLock(lock.lockFile))
-  proc.child.once('exit', () => {
+  process.on('exit', () => { if (lock.lockFile) releaseBridgeLock(lock.lockFile) })
+  proc?.child?.once('exit', () => {
     server.close()
-    releaseBridgeLock(lock.lockFile)
+    if (lock.lockFile) releaseBridgeLock(lock.lockFile)
     process.exit(0)
   })
 }
