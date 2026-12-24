@@ -104,6 +104,7 @@ await fsp.writeFile(stub, [
   "const port = idx === -1 ? 0 : Number(args[idx + 1])",
   "http.createServer((req, res) => {",
   "  if (req.url === '/api/ping') { res.writeHead(200, {'content-type':'text/plain'}); res.end('pong'); return }",
+  "  if (req.url.startsWith('/api/skill')) { res.writeHead(200, {'content-type':'application/json'}); res.end(JSON.stringify({location:{directory:'/tmp'},data:[{name:'demo-skill',description:'stock engine shape',location:'/builtin/demo-skill.md',content:'body'}]})); return }",
   "  if (req.url === '/api/stream') { res.writeHead(200, {'content-type':'text/event-stream'}); res.write('data: ok\\n\\n'); res.end(); return }",
   "  if (req.method === 'POST' && req.url.startsWith('/api/session/') && req.url.endsWith('/prompt')) {",
   "    let raw = ''",
@@ -302,6 +303,20 @@ await check('stock HTML fallbacks on fork-only /api routes become JSON', async (
   return 'HTML fallbacks answered with JSON'
 })
 
+await check('stock /api/skill payload gains Skill.Info id and path', async () => {
+  const response = await fetch(bridgeUrl + '/api/skill')
+  assert(response.status === 200, `status ${response.status}`)
+  const body = await response.json()
+  assert(Array.isArray(body.data) && body.data.length === 1, 'skill list missing')
+  const skill = body.data[0]
+  assert(skill.id === 'demo-skill', `id not filled from name: ${skill.id}`)
+  assert(skill.path === '/builtin/demo-skill.md', `path not filled from location: ${skill.path}`)
+  assert(skill.content === 'body' && skill.description === 'stock engine shape', 'content/description dropped')
+  assert(skill.autoinvoke === false, 'autoinvoke default missing')
+  assert(body.location?.directory === '/tmp', 'envelope location lost')
+  return 'id + path + autoinvoke added'
+})
+
 await check('fork prompt bodies are translated for the stock engine', async () => {
   const response = await fetch(bridgeUrl + '/api/session/ses_test/prompt', {
     method: 'POST',
@@ -355,6 +370,51 @@ await check('unknown egress route returns structured error, not HTML 404', async
   const body = await response.json()
   assert(typeof body.error === 'string', 'missing error message')
   return body.error
+})
+
+await check('usage limits cap prompt dispatches and report state', async () => {
+  const api = (suffix, init) => fetch(bridgeUrl + '/_arcodeapp/usage' + suffix, init)
+  const post = (body) => ({ method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
+  const prompt = (session) => fetch(bridgeUrl + `/api/session/${session}/prompt`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ prompt: { text: 'hello usage' } }),
+  })
+
+  // Earlier prompt translation check already consumed one request: reset first.
+  let res = await api('/reset', post({}))
+  assert(res.status === 200, `reset status ${res.status}`)
+  let body = await (await api('')).json()
+  assert(body.state.requests === 0 && body.state.blocked === 0, 'reset did not clear counters')
+
+  res = await api('/config', post({ config: { usage: { dailyRequestLimit: 2, perSessionLimit: 0, dailyTokenLimit: 0 } } }))
+  assert(res.status === 200, `config status ${res.status}`)
+
+  assert((await prompt('ses_a')).status === 200, 'first prompt blocked early')
+  assert((await prompt('ses_a')).status === 200, 'second prompt blocked early')
+  const third = await prompt('ses_a')
+  assert(third.status === 429, `third prompt status ${third.status}`)
+  const thirdBody = await third.json()
+  assert(thirdBody.code === 'usage_limit' && thirdBody.limit === 'daily-requests', `gate code/limit ${thirdBody.code}/${thirdBody.limit}`)
+
+  // Per-session cap: block the repeat inside one session, allow another.
+  await api('/reset', post({}))
+  await api('/config', post({ config: { usage: { dailyRequestLimit: 0, perSessionLimit: 1 } } }))
+  assert((await prompt('ses_a')).status === 200, 'session cap first prompt blocked')
+  assert((await prompt('ses_a')).status === 429, 'session cap repeat passed')
+  assert((await prompt('ses_b')).status === 200, 'session cap leaked across sessions')
+
+  body = await (await api('?session=ses_a')).json()
+  assert(body.state.enabled === true && body.state.sessions.ses_a.requests === 1, 'summary sessions off')
+  assert(body.session?.requests === 1, 'session query not answered')
+  assert(typeof body.state.ratio === 'number', 'summary ratio missing')
+  await fsp.access(path.join(root, 'arcode-usage.json'))
+
+  // Disabling the gate restores pass-through.
+  await api('/config', post({ config: { usage: { enabled: false } } }))
+  assert((await prompt('ses_a')).status === 200, 'disabled gate still blocking')
+  await api('/config', post({ config: { usage: { enabled: true, dailyRequestLimit: 0, perSessionLimit: 0 } } }))
+  return '429 gate + summary + ledger file'
 })
 
 await check('stopping the bridge reaps the engine', async () => {
