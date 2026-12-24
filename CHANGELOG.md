@@ -5,6 +5,37 @@ application's own version scheme (see `app/VERSION`).
 
 ## [Unreleased]
 
+### Added
+
+- **Usage limits and meter** (`docs/USAGE-LIMITS.md`). The egress bridge keeps
+  a local prompt ledger and can refuse prompts once a budget is spent.
+  - `arcode-usage.json` beside `arcode-egress.json`: daily requests/tokens,
+    blocked count, per-session tallies, last 50 prompt decisions.
+  - `usage` config block in `arcode-egress.json`: `enabled`,
+    `dailyRequestLimit`, `dailyTokenLimit`, `perSessionLimit`, `resetHour`,
+    `warnRatio` (`0` = unlimited).
+  - Gate on `POST /api/session/<id>/prompt`: HTTP 429 `usage_limit` with
+    `limit: daily-requests | daily-tokens | session-requests`.
+  - Routes on both `/_arcodeapp/usage*` and `/_olliecode/usage*`:
+    `GET /usage`, `POST /usage/config`, `POST /usage/reset`.
+- **Standalone backend proxy mode** (PR #21, `docs/STANDALONE-BACKEND.md`).
+  - `--upstream`, `--api-key`, `--auth`, `--auth-header`, `--header` and
+    `ARCODE_BACKEND_*` env configuration; CLI presets for OpenAI, Anthropic,
+    Gemini, OpenRouter and custom hosts.
+  - Streams HTTP/HTTPS and SSE to the configured upstream through the active
+    egress proxy, without requiring `opencode-cli`.
+
+### Fixed
+
+- **#19 — `Schema validation failed: Skill.ID`.** The stock engine answers
+  `/api/skill` with `{name, description, location, content}` while the
+  renderer decodes `Skill.Info` (`id`, `path`, `description`, `content`,
+  `autoinvoke`). The bridge now normalizes the payload before the renderer
+  sees it.
+- **#15 — Linux engine env.** The engine child on Linux gets default `HOME`
+  and `XDG_*` directories when a GUI launch carries none, so provider auth
+  under `~/.config/opencode` resolves instead of failing with a 500.
+
 ### Fixed
 
 - **Windows launch fork storm (electron.exe <-> arcode.exe).** Electron 44 no

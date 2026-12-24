@@ -70,6 +70,7 @@ session workspace, `Connected` model handshake and a streamed reply.*
 | 🎨 | **25 themes** | 17 dark and 8 light palettes — Aurora, Graphite, Ink, Lagoon, Neon, Vapor, Midnight, Phosphor, Paper, Sakura, Porcelain and more. |
 | 🔀 | **Diff & Git** | Integrated diff viewer and Git status inside the workspace. |
 | 🛡️ | **Egress Shield** | Bridge-backed egress actions (Tor, WireProxy, warp, harvest) on `/_arcodeapp/*` routes, with prefix fallback when an engine speaks the legacy route. |
+| 🛡️ | **Usage limits** | Local prompt ledger with daily request/token caps and per-session caps, enforced by the bridge (`/_arcodeapp/usage*`) - see [`docs/USAGE-LIMITS.md`](docs/USAGE-LIMITS.md). |
 | ⚡ | **Offline helpers** | Windows ships Tor, WireProxy and curl-impersonate in `deps/`, plus `freebuff` helpers in `freebuff/`. Linux bundles WireProxy and curl-impersonate via `scripts/fetch-deps.mjs` and uses the distro Tor. |
 | 🧩 | **Readable source** | The main bundle is the source of truth — no obfuscation, no loader, no hidden layer. |
 
