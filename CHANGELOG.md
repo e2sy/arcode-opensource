@@ -16,6 +16,11 @@ application's own version scheme (see `app/VERSION`).
     `warnRatio` (`0` = unlimited).
   - Gate on `POST /api/session/<id>/prompt`: HTTP 429 `usage_limit` with
     `limit: daily-requests | daily-tokens | session-requests`.
+  - Same gate in standalone upstream mode: `POST …/chat/completions`,
+    `…/completions`, `…/responses`, `…/messages`, `:generateContent` and
+    `:streamGenerateContent` are counted before the proxy forwards; blocked
+    calls never reach the upstream. Session id comes from `x-arcode-session`
+    or the body, bodies over 16 MB get HTTP 413 `usage_body_limit`.
   - Routes on both `/_arcodeapp/usage*` and `/_olliecode/usage*`:
     `GET /usage`, `POST /usage/config`, `POST /usage/reset`.
 - **Standalone backend proxy mode** (PR #21, `docs/STANDALONE-BACKEND.md`).

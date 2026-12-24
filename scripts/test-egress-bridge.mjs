@@ -417,6 +417,56 @@ await check('usage limits cap prompt dispatches and report state', async () => {
   return '429 gate + summary + ledger file'
 })
 
+await check('upstream mode meters completion calls with the same gate', async () => {
+  const upstreamHits = []
+  const upstreamServer = http.createServer((req, res) => {
+    let body = ''
+    req.on('data', (c) => { body += c })
+    req.on('end', () => {
+      upstreamHits.push({ url: req.url, auth: req.headers.authorization ?? '' })
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ ok: true, path: req.url }))
+    })
+  })
+  await new Promise((resolve) => upstreamServer.listen(0, '127.0.0.1', resolve))
+  const upstreamPort = upstreamServer.address().port
+  const upstreamState = path.join(root, 'upstream', 'service.json')
+  const child = spawn(process.execPath, [BRIDGE, '--upstream', `http://127.0.0.1:${upstreamPort}`, '--api-key', 'sk-test', '--state', upstreamState], {
+    windowsHide: true,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+  try {
+    const line = await waitForLine(child, /listening on (http:\/\/[^\s]+)/)
+    const url = line.replace(/[.,;]+$/, '')
+    const api = (suffix, init) => fetch(url + '/_arcodeapp/usage' + suffix, init)
+    const post = (body) => ({ method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
+    await api('/reset', post({}))
+    await api('/config', post({ config: { usage: { enabled: true, dailyRequestLimit: 1, perSessionLimit: 0, dailyTokenLimit: 0, resetHour: 0 } } }))
+
+    const complete = (session, text) => fetch(url + '/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-arcode-session': session },
+      body: JSON.stringify({ model: 'gpt-test', messages: [{ role: 'user', content: text }] }),
+    })
+
+    const first = await complete('up_a', 'hello upstream')
+    assert(first.status === 200, `first completion status ${first.status}`)
+    const second = await complete('up_a', 'hello again')
+    assert(second.status === 429, `second completion status ${second.status}`)
+    const gateBody = await second.json()
+    assert(gateBody.code === 'usage_limit' && gateBody.limit === 'daily-requests', `gate ${gateBody.code}/${gateBody.limit}`)
+    assert(upstreamHits.length === 1, `blocked call reached upstream (${upstreamHits.length})`)
+    assert(upstreamHits[0].auth === 'Bearer sk-test', `upstream auth ${upstreamHits[0].auth}`)
+    const summary = await (await api('?session=up_a')).json()
+    assert(summary.state.requests === 1 && summary.state.blocked === 1, `summary ${summary.state.requests}/${summary.state.blocked}`)
+    assert(summary.session?.requests === 1, 'upstream session tally missing')
+  } finally {
+    killTree(child.pid)
+    await new Promise((resolve) => upstreamServer.close(resolve))
+  }
+  return 'completion POSTs gated, blocked call never reached upstream'
+})
+
 await check('stopping the bridge reaps the engine', async () => {
   assert(bridgeChild?.pid > 0, 'bridge pid missing')
   const pid = bridgeChild.pid

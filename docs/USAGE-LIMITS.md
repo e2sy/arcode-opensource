@@ -53,11 +53,20 @@ is not billing.
 
 ## Gate
 
-Only `POST /api/session/<id>/prompt` is counted. The gate runs before the
-request is proxied to the engine:
+In engine mode the gate covers `POST /api/session/<id>/prompt`. In standalone
+upstream mode (`--upstream` or `/p/<profile>`) it covers the provider calls
+themselves: `POST …/chat/completions`, `…/completions`, `…/responses`,
+`…/messages`, `:generateContent` and `:streamGenerateContent`. The gate runs
+before the request is proxied:
 
-- allowed → counters increment, prompt is proxied unchanged
+- allowed → counters increment, request is proxied unchanged
 - blocked → HTTP 429 with `{ "error": "usage limit reached", "code": "usage_limit", "limit": "daily-requests" | "daily-tokens" | "session-requests", "session": "<id>", "usage": { ...summary } }`
+
+Upstream prompts take the session id from the `x-arcode-session` header or a
+`session_id` / `conversation_id` body field, falling back to `upstream`. The
+model is the body's `model` field when present. The token estimate reads the
+`messages`, `input`, `system`, `prompt` or `contents` text. Bodies over 16 MB
+are refused with HTTP 413 `usage_body_limit` before the ledger is touched.
 
 `blocked` counts refused prompts. `recent` keeps the last 50 decisions.
 A new local day at `resetHour` replaces the ledger with fresh counters on the

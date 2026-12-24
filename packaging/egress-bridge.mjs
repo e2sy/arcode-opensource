@@ -1206,6 +1206,72 @@ function ensureBridgeRoutes(req) {
 function isPromptDispatch(method, pathname) {
   return String(method).toUpperCase() === 'POST' && /^\/api\/session\/[^/]+\/prompt$/.test(pathname)
 }
+
+// Standalone upstream mode talks to provider APIs directly instead of the
+// engine's /api/session route, so the metered calls are the completion POSTs
+// themselves (OpenAI/OpenRouter chat+responses, Anthropic messages, Gemini
+// generate). The same ledger and 429 gate apply to them.
+const MAX_UPSTREAM_BODY = 16 * 1024 * 1024
+
+function isUpstreamPromptDispatch(method, pathname) {
+  if (String(method).toUpperCase() !== 'POST') return false
+  return /(?:^|\/)(?:chat\/completions|completions|responses|messages)$/.test(pathname)
+    || /:streamGenerateContent$/.test(pathname)
+    || /:generateContent$/.test(pathname)
+}
+
+function readUpstreamPrompt(req, onBody, onTooLarge) {
+  const chunks = []
+  let size = 0
+  let overflow = false
+  req.on('data', (chunk) => {
+    size += chunk.length
+    if (size > MAX_UPSTREAM_BODY) {
+      overflow = true
+      return
+    }
+    chunks.push(chunk)
+  })
+  req.on('end', () => {
+    if (overflow) {
+      onTooLarge()
+      return
+    }
+    onBody(chunks.length ? Buffer.concat(chunks) : Buffer.alloc(0))
+  })
+}
+
+function collectPromptText(value, depth = 0) {
+  if (depth > 6 || value == null) return ''
+  if (typeof value === 'string') return value
+  if (Array.isArray(value)) return value.map((item) => collectPromptText(item, depth + 1)).join(' ')
+  if (typeof value !== 'object') return ''
+  if (typeof value.text === 'string') return value.text
+  if (typeof value.content === 'string') return value.content
+  if (value.parts !== undefined) return collectPromptText(value.parts, depth + 1)
+  return ''
+}
+
+function upstreamPromptInfo(headers, bodyBuffer) {
+  const parsed = parseBody(bodyBuffer)
+  const headerSession = headers?.['x-arcode-session'] ?? headers?.['x-session-id']
+  let session = typeof headerSession === 'string' ? headerSession.trim() : ''
+  if (!session && parsed && typeof parsed === 'object') {
+    const candidate = parsed.session_id ?? parsed.sessionId ?? parsed.conversation_id ?? parsed.conversationId
+      ?? parsed.metadata?.session_id ?? parsed.metadata?.sessionId
+    if (typeof candidate === 'string' && candidate.trim()) session = candidate.trim()
+  }
+  if (!session) session = 'upstream'
+  const model = typeof parsed?.model === 'string' ? parsed.model : 'unknown'
+  const text = [
+    collectPromptText(parsed?.messages),
+    collectPromptText(parsed?.input),
+    collectPromptText(parsed?.system),
+    collectPromptText(parsed?.prompt),
+    collectPromptText(parsed?.contents),
+  ].join(' ').trim()
+  return { session, model, tokens: estimateTokens(text), textChars: text.length }
+}
 function timingSafeMatch(a, b) {
   const bufA = Buffer.from(String(a ?? ''), 'utf8')
   const bufB = Buffer.from(String(b ?? ''), 'utf8')
@@ -1441,7 +1507,7 @@ function joinUpstreamUrl(baseUrl, incomingUrl, stripPrefix = '') {
   return target
 }
 
-function proxyToUpstream(req, res, profile, egressProxyUrl, stripPrefix = '', serverKey = '') {
+function proxyToUpstream(req, res, profile, egressProxyUrl, stripPrefix = '', serverKey = '', body = null) {
   const target = joinUpstreamUrl(profile.upstream, req.url, stripPrefix)
   const headers = { ...req.headers }
   for (const hop of [
@@ -1496,7 +1562,8 @@ function proxyToUpstream(req, res, profile, egressProxyUrl, stripPrefix = '', se
     else res.end()
   })
   req.once('aborted', () => forwarded.destroy())
-  req.pipe(forwarded)
+  if (body !== null) forwarded.end(body)
+  else req.pipe(forwarded)
 }
 
 function sendJson(res, status, body) {
@@ -2556,6 +2623,37 @@ export async function main(argv = process.argv.slice(2)) {
       return
     }
 
+    // Upstream proxy modes (standalone or /p/<profile>) meter the same ledger
+    // when the request is a completion call; everything else streams through.
+    const dispatchUpstream = (profile, stripPrefix) => {
+      if (!isUpstreamPromptDispatch(req.method, pathname)) {
+        proxyToUpstream(req, res, profile, activeEgressProxyUrl(config, caps), stripPrefix, runtime.serverKey)
+        return
+      }
+      readUpstreamPrompt(req, (bodyBuffer) => {
+        const ledger = rollUsageDay()
+        const info = upstreamPromptInfo(req.headers, bodyBuffer)
+        const gate = usageStatus(config, ledger, info.session, info.tokens)
+        if (gate.blocked) {
+          recordUsage(ledger, info, 'blocked')
+          persistUsage()
+          sendJson(res, 429, {
+            error: 'usage limit reached',
+            code: 'usage_limit',
+            limit: gate.limit,
+            session: info.session,
+            usage: usageSummary(config, ledger),
+          })
+          return
+        }
+        recordUsage(ledger, info, 'allowed')
+        persistUsage()
+        proxyToUpstream(req, res, profile, activeEgressProxyUrl(config, caps), stripPrefix, runtime.serverKey, bodyBuffer)
+      }, () => {
+        sendJson(res, 413, { error: 'request body too large', code: 'usage_body_limit', maxBytes: MAX_UPSTREAM_BODY })
+      })
+    }
+
     const prefixMatch = /^\/p\/([^/]+)(\/.*|$)/.exec(pathname)
     if (prefixMatch) {
       const targetName = decodeURIComponent(prefixMatch[1])
@@ -2564,12 +2662,12 @@ export async function main(argv = process.argv.slice(2)) {
         sendJson(res, 404, { error: `Unknown profile: ${targetName}` })
         return
       }
-      proxyToUpstream(req, res, targetProfile, activeEgressProxyUrl(config, caps), `/p/${prefixMatch[1]}`, runtime.serverKey)
+      dispatchUpstream(targetProfile, `/p/${prefixMatch[1]}`)
       return
     }
 
     if (isUpstreamMode) {
-      proxyToUpstream(req, res, runtime.activeProfile, activeEgressProxyUrl(config, caps), '', runtime.serverKey)
+      dispatchUpstream(runtime.activeProfile, '')
       return
     }
 
