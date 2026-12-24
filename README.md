@@ -354,6 +354,7 @@ Nothing here is shipped yet — this is the roadmap, not a changelog entry.
 | Doc | What's inside |
 | --- | --- |
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Process chain, launcher, shell, engine, IPC, update path |
+| [`docs/USAGE-LIMITS.md`](docs/USAGE-LIMITS.md) | Local prompt ledger, daily/session caps, `/_arcodeapp/usage*` routes |
 | [`docs/PATCHING.md`](docs/PATCHING.md) | Every anchor the patch changes, and why |
 | [`docs/BUILDING.md`](docs/BUILDING.md) | Windows build from scratch |
 | [`docs/BUILDING-LINUX.md`](docs/BUILDING-LINUX.md) | Linux build, engine contract, launcher flags, troubleshooting |

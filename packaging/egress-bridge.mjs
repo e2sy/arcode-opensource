@@ -55,6 +55,10 @@ const TRACE_TIMEOUT_MS = 8000
 const STATE_SAVE_DEBOUNCE_MS = 250
 const MAX_HISTORY = 40
 const MAX_BURNT = 200
+const USAGE_LEDGER_ENTRY = 'arcode-usage.json'
+const USAGE_SAVE_DEBOUNCE_MS = 500
+const MAX_USAGE_RECENT = 50
+const MAX_SKILL_RESPONSE_BYTES = 8 * 1024 * 1024
 
 const METHODS = [
   'auto',
@@ -96,7 +100,147 @@ function defaultConfig() {
     activeProxyIndex: 0,
     autoHarvest: false,
     harvestSources: [],
+    usage: defaultUsageConfig(),
   }
+}
+
+// --- usage limits ---------------------------------------------------------
+//
+// The bridge sees every prompt the renderer sends to the engine, so it keeps
+// a local ledger next to arcode-egress.json and refuses prompts once a limit
+// is hit. Limits of 0 mean unlimited. Days roll over at resetHour local time.
+
+function defaultUsageConfig() {
+  return {
+    enabled: true,
+    dailyRequestLimit: 0,
+    dailyTokenLimit: 0,
+    perSessionLimit: 0,
+    resetHour: 0,
+    warnRatio: 0.8,
+  }
+}
+
+function normalizeUsageConfig(raw) {
+  const base = { ...defaultUsageConfig(), ...(raw && typeof raw === 'object' ? raw : {}) }
+  const count = (v) => {
+    const n = Number(v)
+    return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0
+  }
+  const hour = Number(base.resetHour)
+  const ratio = Number(base.warnRatio)
+  return {
+    enabled: base.enabled !== false,
+    dailyRequestLimit: count(base.dailyRequestLimit),
+    dailyTokenLimit: count(base.dailyTokenLimit),
+    perSessionLimit: count(base.perSessionLimit),
+    resetHour: Number.isFinite(hour) ? Math.max(0, Math.min(23, Math.floor(hour))) : 0,
+    warnRatio: Number.isFinite(ratio) && ratio > 0 && ratio <= 1 ? ratio : 0.8,
+  }
+}
+
+function usageLedgerPath(serviceFile) {
+  return path.join(path.dirname(serviceFile ?? path.join(os.homedir(), '.local', 'state', 'opencode', 'service.json')), USAGE_LEDGER_ENTRY)
+}
+
+function usageDayKey(now, resetHour) {
+  const hour = Number.isFinite(Number(resetHour)) ? Math.max(0, Math.min(23, Math.floor(Number(resetHour)))) : 0
+  const d = new Date(now - hour * 3600000)
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+}
+
+function defaultLedger(day) {
+  return { day, requests: 0, tokens: 0, blocked: 0, sessions: {}, recent: [] }
+}
+
+function normalizeLedger(raw, day) {
+  const ledger = defaultLedger(day)
+  if (!raw || typeof raw !== 'object' || raw.day !== day) return ledger
+  ledger.requests = Math.max(0, Math.floor(Number(raw.requests) || 0))
+  ledger.tokens = Math.max(0, Math.floor(Number(raw.tokens) || 0))
+  ledger.blocked = Math.max(0, Math.floor(Number(raw.blocked) || 0))
+  if (raw.sessions && typeof raw.sessions === 'object') {
+    for (const [id, value] of Object.entries(raw.sessions)) {
+      if (!value || typeof value !== 'object') continue
+      ledger.sessions[id] = {
+        requests: Math.max(0, Math.floor(Number(value.requests) || 0)),
+        tokens: Math.max(0, Math.floor(Number(value.tokens) || 0)),
+      }
+    }
+  }
+  if (Array.isArray(raw.recent)) ledger.recent = raw.recent.slice(0, MAX_USAGE_RECENT)
+  return ledger
+}
+
+function estimateTokens(text) {
+  return Math.max(1, Math.ceil(String(text ?? '').length / 4))
+}
+
+function promptUsageInfo(pathname, bodyBuffer) {
+  const parsed = parseBody(bodyBuffer)
+  const prompt = parsed.prompt && typeof parsed.prompt === 'object' ? parsed.prompt : parsed
+  const text = typeof prompt.text === 'string' ? prompt.text : ''
+  const match = /^\/api\/session\/([^/]+)\/prompt$/.exec(pathname)
+  let session = match ? decodeURIComponent(match[1]) : null
+  if (!session) session = typeof parsed.sessionID === 'string' ? parsed.sessionID : 'default'
+  const rawModel = parsed.model ?? prompt.model ?? parsed.modelID
+  let model = 'unknown'
+  if (typeof rawModel === 'string') model = rawModel
+  else if (rawModel && typeof rawModel === 'object') model = String(rawModel.modelID ?? rawModel.id ?? rawModel.name ?? JSON.stringify(rawModel))
+  return { session, model, tokens: estimateTokens(text), textChars: text.length }
+}
+
+function usageStatus(config, ledger, session, addTokens = 0) {
+  const limits = normalizeUsageConfig(config.usage)
+  const sessionUsage = session ? (ledger.sessions[session] ?? { requests: 0, tokens: 0 }) : null
+  let limit = null
+  if (limits.enabled) {
+    if (limits.dailyRequestLimit > 0 && ledger.requests >= limits.dailyRequestLimit) limit = 'daily-requests'
+    else if (limits.dailyTokenLimit > 0 && (addTokens > 0 ? ledger.tokens + addTokens > limits.dailyTokenLimit : ledger.tokens >= limits.dailyTokenLimit)) limit = 'daily-tokens'
+    else if (limits.perSessionLimit > 0 && sessionUsage && sessionUsage.requests >= limits.perSessionLimit) limit = 'session-requests'
+  }
+  return { blocked: limit !== null, limit, limits, session: sessionUsage }
+}
+
+function usageSummary(config, ledger) {
+  const limits = normalizeUsageConfig(config.usage)
+  const ratios = []
+  if (limits.dailyRequestLimit > 0) ratios.push(ledger.requests / limits.dailyRequestLimit)
+  if (limits.dailyTokenLimit > 0) ratios.push(ledger.tokens / limits.dailyTokenLimit)
+  const ratio = ratios.length ? Math.max(...ratios) : 0
+  return {
+    enabled: limits.enabled,
+    day: ledger.day,
+    requests: ledger.requests,
+    tokens: ledger.tokens,
+    blocked: ledger.blocked,
+    limits,
+    remaining: {
+      requests: limits.dailyRequestLimit > 0 ? Math.max(0, limits.dailyRequestLimit - ledger.requests) : null,
+      tokens: limits.dailyTokenLimit > 0 ? Math.max(0, limits.dailyTokenLimit - ledger.tokens) : null,
+    },
+    ratio: Math.round(ratio * 1000) / 1000,
+    warn: limits.enabled && ratio >= limits.warnRatio && ratio < 1,
+    exceeded: limits.enabled && ratio >= 1,
+    sessions: ledger.sessions,
+    recent: ledger.recent,
+  }
+}
+
+function recordUsage(ledger, info, outcome) {
+  const entry = { ts: Date.now(), session: info.session, model: info.model, tokens: info.tokens, chars: info.textChars ?? 0, outcome }
+  if (outcome === 'allowed') {
+    ledger.requests += 1
+    ledger.tokens += info.tokens
+    const session = ledger.sessions[info.session] ?? { requests: 0, tokens: 0 }
+    session.requests += 1
+    session.tokens += info.tokens
+    ledger.sessions[info.session] = session
+  } else if (outcome === 'blocked') {
+    ledger.blocked += 1
+  }
+  ledger.recent = [entry, ...ledger.recent].slice(0, MAX_USAGE_RECENT)
+  return entry
 }
 
 function defaultState() {
@@ -818,9 +962,16 @@ function recordRotation(state, config, result, method, fromIp) {
 function ensureBridgeRoutes(req) {
   const url = new URL(req.url, 'http://127.0.0.1')
   const pathname = url.pathname
-  return /^\/_(arcodeapp|olliecode)\/egress(?:\/|$)/.test(pathname)
-    ? pathname.replace(/^\/_(?:arcodeapp|olliecode)(?=\/egress)/, '')
-    : null
+  if (/^\/_(arcodeapp|olliecode)\/(?:egress|usage)(?:\/|$)/.test(pathname)) {
+    return pathname.replace(/^\/_(?:arcodeapp|olliecode)(?=\/(?:egress|usage))/, '')
+  }
+  return null
+}
+
+// Prompt routes that consume model quota. Only POST counts; GET/HEAD reads of
+// session state pass through untouched.
+function isPromptDispatch(method, pathname) {
+  return String(method).toUpperCase() === 'POST' && /^\/api\/session\/[^/]+\/prompt$/.test(pathname)
 }
 
 function sendJson(res, status, body) {
@@ -851,6 +1002,47 @@ const MAX_COMPAT_BYTES = 2 * 1024 * 1024
 function isHtmlResponse(upstream) {
   const type = String(upstream.headers['content-type'] ?? '').toLowerCase()
   return type.includes('text/html')
+}
+
+// The stock engine answers /api/skill with {location, data:[{name, description,
+// location, content}]}, but the fork renderer decodes each entry as
+// Skill.Info: id (Skill.ID string) and path (string) are required, and
+// description/autoinvoke/content must exist. Without the aliases the @-mention
+// skill menu throws "Schema validation failed: Skill.ID". Fill the missing
+// fields from the stock shape instead of dropping the payload.
+function normalizeSkillPayload(parsed) {
+  const isArray = Array.isArray(parsed)
+  const items = isArray ? parsed : Array.isArray(parsed?.data) ? parsed.data : null
+  if (!items) return null
+  let changed = false
+  const data = items.map((item) => {
+    if (!item || typeof item !== 'object') return item
+    const out = { ...item }
+    const name = typeof out.name === 'string' ? out.name : ''
+    if (typeof out.id !== 'string' || !out.id) {
+      out.id = name
+      changed = true
+    }
+    if (typeof out.path !== 'string') {
+      out.path = typeof out.location === 'string' ? out.location : name
+      changed = true
+    }
+    if (typeof out.description !== 'string') {
+      out.description = ''
+      changed = true
+    }
+    if (typeof out.content !== 'string') {
+      out.content = ''
+      changed = true
+    }
+    if (typeof out.autoinvoke !== 'boolean') {
+      out.autoinvoke = false
+      changed = true
+    }
+    return out
+  })
+  if (!changed) return null
+  return isArray ? data : { ...parsed, data }
 }
 
 // The fork engine generates a random server password when none is supplied
@@ -1233,6 +1425,39 @@ function proxyToEngine(req, res, upstreamUrl, body, authHeader) {
         })
         return
       }
+      // Stock engines return /api/skill in their own schema; rewrite it into
+      // the fork renderer's Skill.Info shape before the renderer decodes it.
+      const skillTarget = req.method === 'GET' && target.pathname === '/api/skill'
+      const skillEncoding = String(upstream.headers['content-encoding'] ?? '').toLowerCase()
+      if (skillTarget && upstream.statusCode === 200 && !isHtmlResponse(upstream) && (!skillEncoding || skillEncoding === 'identity')) {
+        const chunks = []
+        let size = 0
+        upstream.on('data', (chunk) => {
+          size += chunk.length
+          if (size <= MAX_SKILL_RESPONSE_BYTES) chunks.push(chunk)
+        })
+        upstream.on('end', () => {
+          const raw = Buffer.concat(chunks)
+          let normalized = null
+          try {
+            normalized = normalizeSkillPayload(JSON.parse(raw.toString('utf8')))
+          } catch {}
+          if (!normalized) {
+            res.writeHead(upstream.statusCode, upstream.headers)
+            res.end(raw)
+            return
+          }
+          const payload = Buffer.from(JSON.stringify(normalized), 'utf8')
+          const headersOut = { ...upstream.headers }
+          delete headersOut['content-encoding']
+          delete headersOut['transfer-encoding']
+          headersOut['content-length'] = String(payload.length)
+          res.writeHead(upstream.statusCode, headersOut)
+          res.end(payload)
+        })
+        return
+      }
+
       const compatTarget = target.pathname.startsWith('/api/') || target.pathname.startsWith('/auth/')
       if (compatTarget && isHtmlResponse(upstream)) {
         // Stock engine SPA fallback: answer with compat JSON instead of
@@ -1265,6 +1490,18 @@ function startEngine(opts) {
   const env = { ...process.env }
   delete env.OPENCODE_SERVER_PASSWORD
   delete env.OPENCODE_SERVER_USERNAME
+  if (!IS_WIN) {
+    // GUI-launched Linux sessions often carry no XDG_* or HOME variables. The
+    // stock engine resolves its config and auth under XDG_CONFIG_HOME, so an
+    // empty value hides ~/.config/opencode and every provider call fails with
+    // a 500. Fill the standard defaults before spawning the engine.
+    const home = env.HOME || os.homedir()
+    if (!env.HOME) env.HOME = home
+    if (!env.XDG_CONFIG_HOME) env.XDG_CONFIG_HOME = path.join(home, '.config')
+    if (!env.XDG_STATE_HOME) env.XDG_STATE_HOME = path.join(home, '.local', 'state')
+    if (!env.XDG_CACHE_HOME) env.XDG_CACHE_HOME = path.join(home, '.cache')
+    if (!env.XDG_DATA_HOME) env.XDG_DATA_HOME = path.join(home, '.local', 'share')
+  }
   // Windows .cmd/.bat launchers require cmd.exe; Node rejects them with EINVAL
   // when spawned directly.
   const isBatch = IS_WIN && /\.(cmd|bat)$/i.test(engine)
@@ -1363,10 +1600,42 @@ export async function main(argv = process.argv.slice(2)) {
     saved = JSON.parse(await fsp.readFile(file, 'utf8'))
   } catch {}
   const config = { ...defaultConfig(), ...(saved.config ?? {}) }
+  config.usage = normalizeUsageConfig(config.usage)
   const state = { ...defaultState(), ...(saved.state ?? {}) }
   state.rotating = false
   let writeTimer = null
   const writeNow = () => fsp.writeFile(file, JSON.stringify({ config, state }, null, 2), 'utf8').catch(() => {})
+
+  // Usage ledger: separate file so resetting it never touches egress config,
+  // and a day roll at resetHour starts a fresh counter automatically.
+  const usageFile = usageLedgerPath(stateFile)
+  let usageLedger
+  try {
+    usageLedger = normalizeLedger(JSON.parse(await fsp.readFile(usageFile, 'utf8')), usageDayKey(Date.now(), config.usage.resetHour))
+  } catch {
+    usageLedger = defaultLedger(usageDayKey(Date.now(), config.usage.resetHour))
+  }
+  let usageTimer = null
+  const usageWriteNow = () => fsp.writeFile(usageFile, JSON.stringify(usageLedger, null, 2), 'utf8').catch(() => {})
+  const persistUsage = () => {
+    if (usageTimer) clearTimeout(usageTimer)
+    usageTimer = setTimeout(() => {
+      usageTimer = null
+      usageWriteNow()
+    }, USAGE_SAVE_DEBOUNCE_MS)
+  }
+  const flushUsage = async () => {
+    if (usageTimer) { clearTimeout(usageTimer); usageTimer = null }
+    await usageWriteNow()
+  }
+  const rollUsageDay = () => {
+    const day = usageDayKey(Date.now(), config.usage.resetHour)
+    if (usageLedger.day !== day) {
+      usageLedger = defaultLedger(day)
+      persistUsage()
+    }
+    return usageLedger
+  }
   const persist = () => {
     if (writeTimer) clearTimeout(writeTimer)
     writeTimer = setTimeout(() => {
@@ -1643,6 +1912,34 @@ export async function main(argv = process.argv.slice(2)) {
           sendJson(res, 200, { ok: true, config, state })
           return
         }
+        case '/usage': {
+          const ledger = rollUsageDay()
+          const session = typeof body.session === 'string'
+            ? body.session
+            : new URL(req.url, 'http://127.0.0.1').searchParams.get('session')
+          sendJson(res, 200, {
+            ok: true,
+            config: { usage: config.usage },
+            state: usageSummary(config, ledger),
+            session: session ? (ledger.sessions[session] ?? { requests: 0, tokens: 0 }) : null,
+            sessionLimit: usageStatus(config, ledger, session ?? '').limit,
+          })
+          return
+        }
+        case '/usage/config': {
+          const patch = body.config?.usage ?? body.usage ?? body
+          config.usage = normalizeUsageConfig({ ...config.usage, ...patch })
+          await flush()
+          const ledger = rollUsageDay()
+          sendJson(res, 200, { ok: true, config: { usage: config.usage }, state: usageSummary(config, ledger) })
+          return
+        }
+        case '/usage/reset': {
+          usageLedger = defaultLedger(usageDayKey(Date.now(), config.usage.resetHour))
+          await flushUsage()
+          sendJson(res, 200, { ok: true, config: { usage: config.usage }, state: usageSummary(config, usageLedger) })
+          return
+        }
         default:
           sendJson(res, 404, { error: `Unknown egress route: ${route}` })
       }
@@ -1667,9 +1964,29 @@ export async function main(argv = process.argv.slice(2)) {
       const bodyBuffer = chunks.length ? Buffer.concat(chunks) : null
       if (route) {
         handleEgress(req, res, route, parseBody(bodyBuffer)).catch((err) => sendJson(res, 500, { error: err.message }))
-      } else {
-        proxyToEngine(req, res, upstreamUrl, bodyBuffer, upstreamAuth)
+        return
       }
+      const pathname = new URL(req.url, 'http://127.0.0.1').pathname
+      if (isPromptDispatch(req.method, pathname)) {
+        const ledger = rollUsageDay()
+        const info = promptUsageInfo(pathname, bodyBuffer)
+        const gate = usageStatus(config, ledger, info.session, info.tokens)
+        if (gate.blocked) {
+          recordUsage(ledger, info, 'blocked')
+          persistUsage()
+          sendJson(res, 429, {
+            error: 'usage limit reached',
+            code: 'usage_limit',
+            limit: gate.limit,
+            session: info.session,
+            usage: usageSummary(config, ledger),
+          })
+          return
+        }
+        recordUsage(ledger, info, 'allowed')
+        persistUsage()
+      }
+      proxyToEngine(req, res, upstreamUrl, bodyBuffer, upstreamAuth)
     })
   })
 
@@ -1698,6 +2015,7 @@ export async function main(argv = process.argv.slice(2)) {
     stopChild(proc.child)
     stopChild(wireproxyChild)
     stopChild(sshChild)
+    usageWriteNow()
     releaseBridgeLock(lock.lockFile)
     setTimeout(() => process.exit(0), 300).unref()
   }
