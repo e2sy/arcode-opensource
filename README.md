@@ -81,7 +81,7 @@ session workspace, `Connected` model handshake and a streamed reply.*
 | 🔀 | **Diff & Git** | Integrated diff viewer and Git status inside the workspace. |
 | 🛡️ | **Egress Shield** | Bridge-backed egress actions (Tor, WireProxy, warp, harvest) on `/_arcodeapp/*` routes, with prefix fallback when an engine speaks the legacy route. |
 | 🛡️ | **Usage limits** | Local prompt ledger with daily request/token caps and per-session caps, enforced by the bridge (`/_arcodeapp/usage*`) - see [`docs/USAGE-LIMITS.md`](docs/USAGE-LIMITS.md). |
-| ⚡ | **Offline helpers** | Windows ships Tor, WireProxy and curl-impersonate in `deps/`, plus `freebuff` helpers in `freebuff/`. Linux bundles WireProxy and curl-impersonate via `scripts/fetch-deps.mjs` and uses the distro Tor. |
+| ⚡ | **Offline helpers** | Windows ships Tor, WireProxy and curl-impersonate in `deps/`, plus `freebuff` helpers in `freebuff/`. Linux bundles WireProxy and curl-impersonate via `scripts/fetch-deps.mjs` and uses the distro Tor (`.deb` recommends `tor`; AppImage/tarball prompt to install it when missing). |
 | 🧩 | **Readable source** | The main bundle is the source of truth — no obfuscation, no loader, no hidden layer. |
 
 ---
@@ -111,7 +111,7 @@ Same shell, same bridge routes, different engine packaging.
 | Desktop shell | Electron + `desktop-pkg` | same |
 | Engine | Arcode fork CLI (`opencode-cli.exe`) | official OpenCode CLI `v2.6.7` (GitHub release) + service shim/bridge |
 | Egress Shield | `/_arcodeapp/egress*` on the bridge | same routes, same bridge |
-| IP methods | WARP, Tor, WireGuard, proxy pool, Worker, SSH | same; WARP needs the Cloudflare client, Tor comes from PATH or `deps/` |
+| IP methods | WARP, Tor, WireGuard, proxy pool, Worker, SSH | same; WARP needs the Cloudflare client, Tor comes from the distro (`.deb` Recommends or install prompt), PATH or `deps/` |
 | Bundled helpers | Tor, WireProxy, curl-impersonate | WireProxy and curl-impersonate via `scripts/fetch-deps.mjs`; Tor from the distro |
 | Freebuff engine | `freebuff/` auxiliary engine | not shipped (no Linux build) |
 
@@ -218,6 +218,10 @@ bash scripts/package-release-linux.sh --deb        # .deb (needs dpkg-deb)
 bash scripts/package-release-linux.sh --appimage   # .AppImage (needs appimagetool)
 ```
 
+The `.deb` declares `Recommends: tor`, so `apt install ./arcode-*.deb` installs
+Tor from the distro repos. AppImage, tarball and `dpkg -i` launches show an
+"Install Tor?" prompt with the per-distro install command when Tor is missing.
+
 ---
 
 ## Quick start
@@ -301,6 +305,7 @@ bash scripts/verify-linux.sh --app build/linux/arcode         # staged tree
 node scripts/check-repo.mjs
 node scripts/test-service-shim.mjs
 node scripts/test-fetch-engine.mjs
+node scripts/test-tor-prompt.mjs
 node scripts/apply-opensource-patch.mjs src/desktop --check
 ```
 
@@ -316,6 +321,7 @@ LINUX VERIFY: PASS
 REPO CHECK: PASS
 SERVICE SHIM: PASS
 PASS: 3/3 fetch-engine checks
+TOR PROMPT: PASS
 ```
 
 ### How the tree is laid out
@@ -396,11 +402,13 @@ Nothing here is shipped yet — this is the roadmap, not a changelog entry.
 | [`scripts/check-repo.mjs`](scripts/check-repo.mjs) | Repository health checks |
 | [`scripts/fetch-engine.mjs`](scripts/fetch-engine.mjs) | Linux engine resolver (vendor → npm → GitHub, pinned `v2.6.7` default) |
 | [`scripts/test-service-shim.mjs`](scripts/test-service-shim.mjs) | Service-shim contract tests |
+| [`scripts/test-tor-prompt.mjs`](scripts/test-tor-prompt.mjs) | Tor prompt/distro-command tests + launcher gating |
 | [`scripts/verify.ps1`](scripts/verify.ps1) · [`scripts/verify-linux.sh`](scripts/verify-linux.sh) | Runtime verification |
 | [`scripts/build.ps1`](scripts/build.ps1) · [`scripts/build-linux.sh`](scripts/build-linux.sh) | Full builds |
 | [`scripts/package-release.ps1`](scripts/package-release.ps1) · [`scripts/package-release-linux.sh`](scripts/package-release-linux.sh) | Release artifacts |
 | [`packaging/stock-engine-service.js`](packaging/stock-engine-service.js) | Stock-engine service shim |
 | [`launcher/linux/arcode`](launcher/linux/arcode) | POSIX launcher |
+| [`launcher/linux/tor-prompt/`](launcher/linux/tor-prompt/main.cjs) | Missing-Tor install prompt and distro command mapping |
 | [`installer/`](installer/linux/install.sh) | Inno Setup definition + Linux installer, `.desktop`, AppStream |
 | [`.github/workflows/`](.github/workflows/linux.yml) | `ci.yml` + `linux.yml` |
 | [`docs/`](docs/BUILDING-LINUX.md) | Documentation and assets |

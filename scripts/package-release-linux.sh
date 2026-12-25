@@ -99,6 +99,7 @@ Version: $version
 Section: devel
 Priority: optional
 Architecture: $deb_arch
+Recommends: tor
 Installed-Size: $installed_size
 Maintainer: e2sy <noreply@github.com>
 Homepage: https://github.com/e2sy/arcode-opensource

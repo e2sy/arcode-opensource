@@ -10,6 +10,7 @@
 #   ARCODE_DISABLE_GPU=1    force --disable-gpu
 #   ARCODE_OZONE_PLATFORM=wayland|x11|auto
 #   ARCODE_ELECTRON=/path   use a different Electron binary
+#   ARCODE_NO_TOR_PROMPT=1  skip the missing-Tor install prompt
 set -eu
 
 # --- resolve the real location of this script (follow symlinks) --------------
@@ -126,6 +127,28 @@ if [ -d /dev/shm ]; then
     esac
     if [ "$shm_kb" -gt 0 ] && [ "$shm_kb" -lt 262144 ]; then
         flags="$flags --disable-dev-shm-usage"
+    fi
+fi
+
+# --- Tor install prompt ------------------------------------------------------
+# .deb installs recommend tor, so apt normally installs it up-front. For
+# AppImage/tarball/dpkg installs (or when Recommends was skipped), offer the
+# distro package command once. The prompt app handles pkexec/copy/guide.
+tor_prompt_marker=${XDG_CONFIG_HOME:-$HOME/.config}/arcode/no-tor-prompt
+if [ "${ARCODE_NO_TOR_PROMPT:-0}" != "1" ] \
+   && [ -d "$app_root/tor-prompt" ] \
+   && [ ! -e "$tor_prompt_marker" ] \
+   && { [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; }; then
+    tor_ready=0
+    if command -v tor >/dev/null 2>&1; then
+        tor_ready=1
+    elif [ -x "$app_root/deps/tor/tor" ] || [ -x "$app_dir/deps/tor/tor" ]; then
+        tor_ready=1
+    fi
+    if [ "$tor_ready" -eq 0 ]; then
+        # shellcheck disable=SC2086 # flags is a deliberately word-split list
+        ARCODE_TOR_PROMPT_MARKER="$tor_prompt_marker" \
+            "$electron" "$app_root/tor-prompt" $flags >/dev/null 2>&1 || true
     fi
 fi
 

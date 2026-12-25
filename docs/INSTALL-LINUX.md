@@ -54,7 +54,13 @@ chmod +x arcode-opensource-2027.2.21.21-v2-beta-linux-x64.AppImage
 ./arcode-opensource-2027.2.21.21-v2-beta-linux-x64.AppImage
 ```
 
-The `.deb` installs to `/opt/arcode` with `/usr/bin/arcode` as the entry point.
+The `.deb` installs to `/opt/arcode` with `/usr/bin/arcode` as the entry point
+and declares `Recommends: tor`, so `apt install ./arcode-*.deb` installs Tor
+from the distro repositories automatically. If Tor is still missing (AppImage,
+tarball, `dpkg -i` without recommends), the launcher shows an **Install Tor?**
+prompt with your distro's package command and can run it via `pkexec` or copy
+it. Choose **Don't ask again** to hide the prompt (stored at
+`~/.config/arcode/no-tor-prompt`), or launch with `ARCODE_NO_TOR_PROMPT=1`.
 The AppImage needs `libfuse2` on Ubuntu 24.04 (`sudo apt install libfuse2t64`).
 
 ## Where state lives
@@ -64,6 +70,7 @@ The AppImage needs `libfuse2` on Ubuntu 24.04 (`sudo apt install libfuse2t64`).
 | `~/.config/arcode-electron` | Electron `userData`: settings, window state, session index |
 | `~/.cache/arcode-electron` | Chromium cache, GPU shader cache |
 | `~/.config/arcode` | CLI configuration when the engine writes one |
+| `~/.config/arcode/no-tor-prompt` | Marker written by "Don't ask again" in the missing-Tor prompt (`$XDG_CONFIG_HOME` respected) |
 
 Nothing is sent to a license server. There is no activation file.
 
@@ -87,8 +94,9 @@ Or, for a package install: `sudo apt remove arcode`.
 
 - Helper binaries: the Linux build can carry `deps/wireproxy` and
   `deps/impersonate` (fetched by `scripts/fetch-deps.mjs`); Tor comes from the
-  distro package (`tor` on `PATH`) or a binary dropped in `deps/tor/`. The
-  `freebuff/` auxiliary engine is Windows-only.
+  distro package (`tor` on `PATH`), the `.deb` `Recommends: tor` install, or a
+  binary dropped in `deps/tor/`. AppImage/tarball builds offer to install Tor
+  when it is missing. The `freebuff/` auxiliary engine is Windows-only.
 - Auto-update is not wired for Linux; replace the tree to upgrade.
 
 ## Engine binary

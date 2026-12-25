@@ -88,6 +88,7 @@ and `--disable-dev-shm-usage` when `/dev/shm` is small. Overrides:
 | `ARCODE_DISABLE_GPU=1` | pass `--disable-gpu` |
 | `ARCODE_OZONE_PLATFORM=wayland\|x11\|auto` | pin the display backend |
 | `ARCODE_ELECTRON=/path/to/electron` | use another Electron binary |
+| `ARCODE_NO_TOR_PROMPT=1` | skip the missing-Tor install prompt (same as "Don't ask again") |
 
 ### 3. Install without root
 
@@ -200,12 +201,17 @@ service takeover between versions, persistent PTY handoff, and the
 node scripts/apply-opensource-patch.mjs build/linux/arcode            # install shim + bridge
 node scripts/apply-opensource-patch.mjs build/linux/arcode --check    # report only
 node scripts/test-service-shim.mjs                                    # detection + spawn/stop
+node scripts/test-tor-prompt.mjs                                      # distro commands + launcher gate
 ```
 
 `verify-linux.sh` requires `opencode-cli.version` to be `2.6.7` and asserts
 that the stock shim marker and egress bridge are installed beside it. A
 mismatch fails the build instead of shipping a window that cannot start a
-session.
+session. `test-tor-prompt.mjs` checks OS detection and package-manager
+commands for Debian/Ubuntu, Fedora, Arch, openSUSE, Alpine, Void, Solus,
+Gentoo and NixOS, the `.deb` `Recommends: tor` field, and real launcher gating
+(prompts once when Tor is missing; skips on marker, `ARCODE_NO_TOR_PROMPT=1`,
+`tor` on `PATH`, or bundled `deps/tor/tor`).
 
 ## Helper binaries
 
@@ -221,11 +227,16 @@ build/linux/arcode/deps/impersonate/curl-impersonate
 | --- | --- | --- |
 | WireProxy | `pufferffish/wireproxy` release | WireGuard IP method |
 | curl-impersonate | `lexiforest/curl-impersonate` release | TLS-fingerprint-preserving egress probes |
-| Tor | distro package (`tor` on `PATH`) | Tor IP method |
+| Tor | distro package (`tor` on `PATH`); `.deb` recommends `tor` | Tor IP method |
 
 Tor has no static Linux build from the Tor Project, so the build does not
-download it. Install it with the package manager (`sudo apt install tor`) or
-copy a binary in:
+download it. `.deb` packages declare `Recommends: tor` (apt installs Tor up
+front); when Tor is still missing (AppImage, tarball, `dpkg -i`), the launcher
+runs `tor-prompt` and shows the distro-specific install command (`apt`, `dnf`,
+`pacman`, `zypper`, `apk`, `xbps`, `eopkg`; guidance for Gentoo/NixOS), with
+`pkexec` auto-install, copy-command and "Don't ask again" options. The skip
+marker is `~/.config/arcode/no-tor-prompt`; `ARCODE_NO_TOR_PROMPT=1` skips it
+for one launch. Or copy a binary in:
 
 ```bash
 node scripts/fetch-deps.mjs --target build/linux/arcode

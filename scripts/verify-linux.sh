@@ -101,6 +101,9 @@ for rel in \
     'src/desktop/out/preload/index.cjs' \
     'src/desktop/out/renderer/index.html' \
     'launcher/linux/arcode' \
+    'launcher/linux/tor-install.cjs' \
+    'launcher/linux/tor-prompt/main.cjs' \
+    'launcher/linux/tor-prompt/package.json' \
     'installer/linux/ai.arcode.desktop' \
     'installer/linux/ai.arcode.desktop.metainfo.xml' \
     'installer/linux/install.sh' \
@@ -116,6 +119,9 @@ if [ -n "$app" ]; then
     for rel in \
         'arcode' \
         'VERSION' \
+        'tor-install.cjs' \
+        'tor-prompt/main.cjs' \
+        'tor-prompt/package.json' \
         'desktop-pkg/package.json' \
         'desktop-pkg/out/main/index.js' \
         'desktop-pkg/out/preload/index.cjs' \

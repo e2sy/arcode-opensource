@@ -89,6 +89,15 @@ so it falls back to the system binaries on `PATH`:
   `/opt/cloudflare-warp/bin` (override with `ARCODE_WARP_CLI`).
 - `tor`, `wireproxy`, `ssh` and `curl` from the distribution.
 
+The `.deb` declares `Recommends: tor`, so apt installs Tor with the package.
+AppImage and tarball builds (and `dpkg -i` without recommends) check for Tor
+at launch and show an **Install Tor?** prompt with the distro-specific command
+(`apt`, `dnf`, `pacman`, `zypper`, `apk`, `xbps`, `eopkg`; guidance for Gentoo
+and NixOS). The prompt can run the command via `pkexec`, copy it, or open the
+Tor download guide; "Don't ask again" writes `~/.config/arcode/no-tor-prompt`
+and `ARCODE_NO_TOR_PROMPT=1` skips it. Tor already on `PATH` or in
+`deps/tor/tor` suppresses the prompt.
+
 Install or update the Cloudflare client from
 <https://pkg.cloudflareclient.com/>. With the official apt repository and
 root, the Shield `{"action":"update"}` route runs `apt-get update` and

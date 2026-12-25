@@ -7,6 +7,15 @@ application's own version scheme (see `app/VERSION`).
 
 ### Added
 
+- **Linux Tor install prompt and `.deb` recommendation.** The `.deb` now
+  declares `Recommends: tor`, so `apt install` brings in Tor with the package.
+  When Tor is still missing (AppImage, tarball or `dpkg -i` without recommends),
+  the launcher shows an **Install Tor?** prompt with the distro-specific
+  command (`apt`, `dnf`, `pacman`, `zypper`, `apk`, `xbps`, `eopkg`; guidance
+  for Gentoo and NixOS). The prompt offers `pkexec` auto-install, copy command,
+  Tor's download guide and "Don't ask again"
+  (`~/.config/arcode/no-tor-prompt`); `ARCODE_NO_TOR_PROMPT=1` skips it. Tor on
+  `PATH` or in `deps/tor/` suppresses the prompt.
 - **Usage limits and meter** (`docs/USAGE-LIMITS.md`). The egress bridge keeps
   a local prompt ledger and can refuse prompts once a budget is spent.
   - `arcode-usage.json` beside `arcode-egress.json`: daily requests/tokens,
