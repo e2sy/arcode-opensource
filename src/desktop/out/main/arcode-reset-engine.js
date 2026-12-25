@@ -102,43 +102,75 @@ function _arcWarpV6(force) {
 }
 let _arcProxySrv = null;
 let _arcProxyPort = 0;
-function _arcProxyUrl() { return "http://127.0.0.1:" + _arcProxyPort; }
+let _arcProxyStarting = false;
+const _arcProxyKeys = ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"];
+// Any loopback HTTP proxy URL this engine could have advertised. Matching
+// values are ours to clear; a dead one is what produced ECONNREFUSED.
+function _arcLoopbackProxyRe(value) {
+  return /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\]):\d+\/?$/i.test(String(value || "").trim());
+}
+function _arcProxyLive() {
+  return !!(_arcProxySrv && _arcProxyPort > 0 && _arcProxySrv.listening);
+}
 function _arcApplyProxyEnv() {
-  if (!_arcProxyPort) return false;
-  const url = _arcProxyUrl();
-  for (const k of ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]) {
-    process.env[k] = url;
+  if (!_arcProxyLive()) {
+    _arcClearProxyEnv();
+    return false;
   }
+  const url = "http://127.0.0.1:" + _arcProxyPort;
+  for (const k of _arcProxyKeys) process.env[k] = url;
   process.env.NO_PROXY = "127.0.0.1,localhost,::1";
   process.env.no_proxy = process.env.NO_PROXY;
   return true;
 }
 function _arcClearProxyEnv() {
-  for (const k of ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]) {
-    if (process.env[k] && String(process.env[k]).includes("127.0.0.1:" + _arcProxyPort)) delete process.env[k];
+  for (const k of _arcProxyKeys) {
+    if (_arcLoopbackProxyRe(process.env[k])) delete process.env[k];
+  }
+  for (const k of ["NO_PROXY", "no_proxy"]) {
+    if (process.env[k] === "127.0.0.1,localhost,::1") delete process.env[k];
   }
 }
-function _arcDial(host, port, attempt) {
+function _arcTcpConnect(opts, timeoutMs = 12000) {
   return new Promise((resolve, reject) => {
-    const v6 = _arcWarpV6(attempt > 0);
-    const go = (addr, family) => {
-      const opts = { host: addr, port, noDelay: true };
-      if (v6 && family === 6) { opts.localAddress = v6; opts.family = 6; }
-      const sock = _arcNet.connect(opts);
-      sock.setNoDelay(true);
-      sock.setKeepAlive(true, 30000);
-      sock.once("connect", () => resolve(sock));
-      sock.once("error", (err) => { try { sock.destroy(); } catch {}; reject(err); });
+    let sock;
+    try { sock = _arcNet.connect(opts); } catch (e) { reject(e); return; }
+    let done = false;
+    const finish = (fn, val) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      fn(val);
     };
+    const timer = setTimeout(() => {
+      try { sock.destroy(); } catch {}
+      finish(reject, Object.assign(new Error("connect timeout"), { code: "ETIMEDOUT" }));
+    }, timeoutMs);
+    sock.setNoDelay(true);
+    sock.setKeepAlive(true, 30000);
+    sock.once("connect", () => finish(resolve, sock));
+    sock.once("error", (err) => finish(reject, err));
+  });
+}
+function _arcDial(host, port) {
+  // Prefer the WARP tunnel's IPv6 source; if WARP has no address or the IPv6
+  // source path fails, fall back to a normal dial so a request never dies
+  // just because the tunnel lane is between rotations.
+  return new Promise((resolve, reject) => {
+    const direct = () => _arcTcpConnect({ host, port }).then(resolve, reject);
+    const v6 = _arcWarpV6(false);
+    if (!v6) { direct(); return; }
     _arcDns.lookup(host, { family: 6 }, (err, addr) => {
-      if (!err && addr) go(addr, 6);
-      else go(host, 0);
+      if (err || !addr) { direct(); return; }
+      _arcTcpConnect({ host: addr, port, family: 6, localAddress: v6 })
+        .then(resolve, () => direct());
     });
   });
 }
 function _arcStartEgressProxy() {
   if (_arcProxySrv) { _arcApplyProxyEnv(); return _arcProxyPort; }
-  if (!_arcWarpV6(true)) return 0;
+  if (_arcProxyStarting) return _arcProxyPort;
+  _arcProxyStarting = true;
   const srv = _arcHttp.createServer((req, res) => {
     try { res.writeHead(405); res.end(); } catch {}
   });
@@ -151,13 +183,8 @@ function _arcStartEgressProxy() {
     const drop = () => { if (closed) return; closed = true; try { client.destroy(); } catch {}; };
     (async () => {
       let up = null;
-      try { up = await _arcDial(host, port, 0); }
-      catch (e1) {
-        const code = e1 && e1.code;
-        if (code === "EADDRNOTAVAIL" || code === "ENETUNREACH" || code === "EADDRINUSE") {
-          try { up = await _arcDial(host, port, 1); } catch { drop(); return; }
-        } else { drop(); return; }
-      }
+      try { up = await _arcDial(host, port); }
+      catch { drop(); return; }
       if (closed) { try { up.destroy(); } catch {}; return; }
       try {
         client.write("HTTP/1.1 200 Connection Established\r\nProxy-Agent: Arcode\r\n\r\n");
@@ -171,24 +198,48 @@ function _arcStartEgressProxy() {
       } catch { drop(); }
     })();
   });
-  const tryPort = (i) => {
-    const ports = [31987, 31988, 31989, 0];
-    if (i >= ports.length) return;
-    const onError = () => { try { srv.close(); } catch {}; tryPort(i + 1); };
-    srv.once("error", onError);
-    srv.listen(ports[i], "127.0.0.1", () => {
+  // Permanent no-op handler keeps a late server error from becoming an
+  // unhandled 'error' event; listen errors are still caught by onError below.
+  srv.on("error", () => {});
+  srv.on("close", () => {
+    if (_arcProxySrv === srv) {
+      _arcProxySrv = null;
+      _arcProxyPort = 0;
+      _arcClearProxyEnv();
+      _arcServiceJson();
+    }
+  });
+  // The listener is address-family agnostic: each CONNECT dial re-reads the
+  // WARP IPv6 source, so it binds once and never closes on a lane change.
+  const ports = [31987, 31988, 31989, 0];
+  const listenNext = (i) => {
+    if (i >= ports.length) { _arcProxyStarting = false; return; }
+    const onError = () => {
       srv.removeListener("error", onError);
-      _arcProxySrv = srv;
-      _arcProxyPort = srv.address().port;
-      _arcApplyProxyEnv();
-    });
+      setImmediate(() => listenNext(i + 1));
+    };
+    srv.once("error", onError);
+    try {
+      srv.listen(ports[i], "127.0.0.1", () => {
+        srv.removeListener("error", onError);
+        _arcProxyStarting = false;
+        _arcProxySrv = srv;
+        _arcProxyPort = srv.address().port;
+        _arcApplyProxyEnv();
+        _arcServiceJson();
+      });
+    } catch {
+      srv.removeListener("error", onError);
+      setImmediate(() => listenNext(i + 1));
+    }
   };
-  tryPort(0);
+  listenNext(0);
   return _arcProxyPort;
 }
 function _arcRestartEgressProxy() {
-  try { if (!_arcProxySrv) return; } catch {}
   _arcApplyProxyEnv();
+  if (_arcProxyLive()) return _arcProxyPort;
+  return _arcStartEgressProxy();
 }
 
 // ---------------------------------------------------------------------------
@@ -240,6 +291,7 @@ function _arcAutoRestart() {
   if (_arcRestarting) return;
   _arcRestarting = true;
   setTimeout(() => {
+    _arcClearProxyEnv();
     try { g.relaunch(); } catch {}
     try { g.exit(0); } catch {}
   }, 1500);
@@ -689,21 +741,32 @@ function _arcQuotaHit(text) {
 // (the bundled service, the CLI, plugins) inherits the same egress.
 function _arcServiceJson() {
   try {
-    if (!_arcProxyPort) return false;
     const dir = T.join(se(), ".config", "opencode");
     const file = T.join(dir, "service.json");
+    const live = _arcProxyLive();
+    if (!live && !ae(file)) return false;
     let cfg = {};
     try { cfg = JSON.parse(y(file, "utf8")) || {}; } catch { cfg = {}; }
     if (typeof cfg !== "object") cfg = {};
     const env = cfg.env && typeof cfg.env === "object" ? cfg.env : {};
-    const url = "http://127.0.0.1:" + _arcProxyPort;
-    for (const k of ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]) env[k] = url;
-    env.NO_PROXY = "127.0.0.1,localhost,::1";
-    env.no_proxy = env.NO_PROXY;
+    if (live) {
+      const url = "http://127.0.0.1:" + _arcProxyPort;
+      for (const k of _arcProxyKeys) env[k] = url;
+      env.NO_PROXY = "127.0.0.1,localhost,::1";
+      env.no_proxy = env.NO_PROXY;
+    } else {
+      // Never publish a loopback proxy URL nothing is listening on.
+      for (const k of _arcProxyKeys) {
+        if (_arcLoopbackProxyRe(env[k])) delete env[k];
+      }
+      for (const k of ["NO_PROXY", "no_proxy"]) {
+        if (env[k] === "127.0.0.1,localhost,::1") delete env[k];
+      }
+    }
     cfg.env = env;
     oe(dir, { recursive: true });
     C(file, JSON.stringify(cfg, null, 2), "utf8");
-    return true;
+    return live;
   } catch { return false; }
 }
 
@@ -772,9 +835,11 @@ function _arcRetireLegacy() {
 }
 
 function _arcRebindProxy() {
-  try { if (_arcProxySrv) _arcProxySrv.close(); } catch {}
-  _arcProxySrv = null;
-  _arcProxyPort = 0;
+  // The listener is address-agnostic and each CONNECT dial reads the current
+  // WARP IPv6 source. Keep the same socket bound so no request lands on a
+  // closed port between teardown and rebind.
+  _arcApplyProxyEnv();
+  if (_arcProxyLive()) return _arcProxyPort;
   return _arcStartEgressProxy();
 }
 
@@ -787,23 +852,19 @@ async function _arcKeeperTick() {
     if (!v6) {
       const bin = _arcWarpCli();
       if (bin) { _arcRun(bin, "mode warp", 10000); _execSync(`"${bin}" --accept-tos connect`, { stdio: "ignore", timeout: 15000, windowsHide: true }); }
-      return;
     }
-    if (!_arcProxySrv || !_arcProxyPort) {
-      _arcStartEgressProxy();
-      _arcServiceJson();
-      return;
-    }
-    const st = _arcReadState();
-    if (st.laneV6 && st.laneV6 !== v6) {
-      _arcRebindProxy();
-      st.laneV6 = v6;
-      _arcWriteState(st);
-    } else if (!st.laneV6) {
-      st.laneV6 = v6;
-      _arcWriteState(st);
-    }
+    // Keep the loopback listener bound even while WARP has no IPv6 lane; the
+    // CONNECT dial falls back to a direct dial, so the advertised proxy URL
+    // is always reachable and no dead port is left in the environment.
+    if (!_arcProxyLive()) _arcStartEgressProxy();
+    _arcApplyProxyEnv();
     _arcServiceJson();
+    if (!v6) return;
+    const st = _arcReadState();
+    if (st.laneV6 !== v6) {
+      st.laneV6 = v6;
+      _arcWriteState(st);
+    }
   } catch {}
 }
 
@@ -930,6 +991,7 @@ function _arcRegisterHandlers() {
   });
   ee.handle("opencode:restart-app", () => {
     setTimeout(() => {
+      _arcClearProxyEnv();
       try { g.relaunch(); } catch {}
       g.exit(0);
     }, 250);

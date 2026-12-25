@@ -32,6 +32,25 @@ application's own version scheme (see `app/VERSION`).
 
 ### Fixed
 
+- **ECONNREFUSED through a dead egress proxy port.** The reset engine's
+  loopback proxy listener was only started when WARP already had a full-tunnel
+  IPv6 address, and it was closed and re-bound on every lane rebind; in
+  `WarpProxy` mode, during a reconnect, or between close and listen the
+  advertised `HTTP(S)_PROXY=http://127.0.0.1:31987` had no listener and every
+  model fetch / session drain failed with `ECONNREFUSED`.
+  - The listener now always binds at boot, is address-family agnostic and is
+    never closed on a lane change: each `CONNECT` dial re-reads the current
+    WARP IPv6 source and falls back to a direct dial when the tunnel lane is
+    unavailable, so the advertised port is always open.
+  - Loopback proxy variables are only written while the listener is actually
+    listening (`_arcProxyLive()`), and the keeper clears stale loopback
+    `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` values from `process.env` and
+    `service.json` whenever no listener is live.
+  - The keeper always ensures the listener and keeps WARP in full-tunnel
+    mode, even when no IPv6 address is present yet.
+  - Process env is cleared before every relaunch (auto-restart and
+    `opencode:restart-app`) so the new process never inherits a proxy URL
+    whose owning socket just closed.
 - **Automatic limit reset engine.** The desktop main process now boots
   `out/main/arcode-reset-engine.js` with the same flow as the Open Ghost
   build: full-tunnel WARP identity hop (registration renewal first,

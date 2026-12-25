@@ -171,7 +171,7 @@ $resetEngineSrc = Join-Path $Root 'src\desktop\out\main\arcode-reset-engine.js'
 $resetEngineApp = Join-Path $Root 'app\desktop-pkg\out\main\arcode-reset-engine.js'
 if ((Test-Path $resetEngineSrc) -and (Test-Path $resetEngineApp)) {
     $engineText = [System.IO.File]::ReadAllText($resetEngineSrc)
-    $engineMarkers = @('function executeResetLimit()', 'function _arcRotateWarp()', 'function _arcAutoRestart()', 'function _arcAutoResume()', 'function _arcStuckRescue()', 'registration new', 'opencode:reset-limit', 'opencode-local.db')
+    $engineMarkers = @('function executeResetLimit()', 'function _arcRotateWarp()', 'function _arcAutoRestart()', 'function _arcAutoResume()', 'function _arcStuckRescue()', 'registration new', 'opencode:reset-limit', 'opencode-local.db', 'function _arcProxyLive()', 'function _arcLoopbackProxyRe(', 'function _arcKeeperTick()')
     $missingEngine = @($engineMarkers | Where-Object { -not $engineText.Contains($_) })
     if ($missingEngine.Count -eq 0) { Pass 'reset engine carries the full reset flow' }
     else { Fail ('reset engine missing: ' + ($missingEngine -join ', ')) }
