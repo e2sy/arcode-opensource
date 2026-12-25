@@ -1921,9 +1921,11 @@ function proxyToEngine(req, res, upstreamUrl, body, authHeader) {
       }
 
       const compatTarget = target.pathname.startsWith('/api/') || target.pathname.startsWith('/auth/')
-      if (compatTarget && isHtmlResponse(upstream)) {
-        // Stock engine SPA fallback: answer with compat JSON instead of
-        // letting the renderer throw UnsupportedContentType: text/html.
+      const bareNotFound = upstream.statusCode === 404 && !upstream.headers['content-type']
+      if (compatTarget && (isHtmlResponse(upstream) || bareNotFound)) {
+        // Stock engine SPA fallbacks return HTML and the pinned fork engine
+        // returns a bare 404 for unknown API routes; both must become compat
+        // JSON so the renderer does not throw UnsupportedContentType.
         upstream.resume()
         compatApiResponse(req.method ?? 'GET', target, upstreamUrl, authHeader)
           .then((result) => respondCompat(res, result))

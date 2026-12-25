@@ -118,6 +118,7 @@ await fsp.writeFile(stub, [
   "    })",
   "    return",
   "  }",
+  "  if (req.url === '/api/bare-missing') { res.writeHead(404); res.end(); return }",
   "  if (req.url.startsWith('/api/')) { res.writeHead(200, {'content-type':'text/html; charset=utf-8'}); res.end('<!doctype html><html><body>spa</body></html>'); return }",
   "  if (req.url.startsWith('/vcs')) { res.writeHead(200, {'content-type':'application/json'}); res.end(JSON.stringify({branch:'main',default_branch:'master'})); return }",
   "  res.writeHead(200, {'content-type':'application/json'}); res.end(JSON.stringify({engine:true,url:req.url}))",
@@ -318,6 +319,12 @@ await check('stock HTML fallbacks on fork-only /api routes become JSON', async (
   assert((missing.headers.get('content-type') ?? '').includes('application/json'), 'missing route is not JSON')
   const missingBody = await missing.json()
   assert(typeof missingBody.message === 'string', 'missing route message missing')
+
+  const bareMissing = await fetch(bridgeUrl + '/api/bare-missing')
+  assert(bareMissing.status === 404, `bare missing route status ${bareMissing.status}`)
+  assert((bareMissing.headers.get('content-type') ?? '').includes('application/json'), 'bare missing route is not JSON')
+  const bareMissingBody = await bareMissing.json()
+  assert(typeof bareMissingBody.message === 'string', 'bare missing route message missing')
 
   const stats = await fetch(bridgeUrl + '/api/experimental/session/stats')
   assert(stats.status === 200, `stats status ${stats.status}`)
