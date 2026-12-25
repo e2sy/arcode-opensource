@@ -547,6 +547,29 @@ await check('incompatible engine database is backed up and the engine retried on
   }
 })
 
+await check('reset engine finds the platform CLI binary (Linux has no .exe)', () => {
+  const source = fs.readFileSync(path.join(repo, 'src', 'desktop', 'out', 'main', 'arcode-reset-engine.js'), 'utf8')
+  const match = source.match(/function _arcCliPath\(\) \{[\s\S]*?\n\}/)
+  assert(match, '_arcCliPath source not found')
+  const lookup = (platform, appPath, resourcesPath, existing) => {
+    const processStub = { platform, resourcesPath }
+    const g = { getAppPath: () => appPath }
+    const ae = (file) => existing.includes(file)
+    const resolve = new Function('process', 'T', 'g', 'ae', `${match[0]}; return _arcCliPath`)(processStub, path, g, ae)
+    return resolve()
+  }
+  const rel = (...parts) => path.join(...parts)
+  assert(lookup('linux', '/app', '/res', [rel('/res', 'opencode-cli')]) === rel('/res', 'opencode-cli'), 'Linux packaged resourcesPath binary not found')
+  assert(lookup('linux', '/app', '/res', [rel('/app', 'resources', 'opencode')]) === rel('/app', 'resources', 'opencode'), 'Linux app resources binary fallback not found')
+  assert(lookup('linux', '/app', '/res', [rel('/res', 'opencode-cli.exe')]) === null, 'Linux accepted a .exe-only binary')
+  assert(lookup('win32', '/app', '/res', [rel('/res', 'opencode-cli.exe')]) === rel('/res', 'opencode-cli.exe'), 'Windows .exe binary not found')
+  assert(lookup('win32', '/app', '/res', [rel('/app', 'resources', 'opencode.exe')]) === rel('/app', 'resources', 'opencode.exe'), 'Windows app resources fallback not found')
+  const both = [rel('/app', 'resources', 'opencode-cli'), rel('/res', 'opencode-cli')]
+  assert(lookup('linux', '/app', '/res', both) === rel('/app', 'resources', 'opencode-cli'), 'app resources should take priority')
+  assert(lookup('linux', '/app', '/res', []) === null, 'missing binary should return null')
+  return 'Linux + Windows names, fallback order'
+})
+
 await check('stopping the bridge reaps the engine', async () => {
   assert(bridgeChild?.pid > 0, 'bridge pid missing')
   const pid = bridgeChild.pid

@@ -252,10 +252,18 @@ function _arcSaveResume(sessions) {
 }
 function _arcCliPath() {
   try {
-    const cli = T.join(process.resourcesPath, "opencode-cli.exe");
-    if (ae(cli)) return cli;
-    const alt = T.join(g.getAppPath(), "resources", "opencode-cli.exe");
-    return ae(alt) ? alt : null;
+    const names = process.platform === "win32"
+      ? ["opencode-cli.exe", "opencode.exe"]
+      : ["opencode-cli", "opencode"];
+    const dirs = [
+      T.join(g.getAppPath(), "resources"),
+      ...(process.resourcesPath ? [process.resourcesPath] : []),
+    ];
+    for (const dir of dirs) for (const name of names) {
+      const cli = T.join(dir, name);
+      if (ae(cli)) return cli;
+    }
+    return null;
   } catch { return null; }
 }
 function _arcAutoResume() {

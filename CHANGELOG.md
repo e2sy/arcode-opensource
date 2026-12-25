@@ -32,6 +32,13 @@ application's own version scheme (see `app/VERSION`).
 
 ### Fixed
 
+- **Linux auto-continue after a limit reset could never start.** The reset
+  engine resolved its CLI binary as `opencode-cli.exe` only, while Linux ships
+  `resources/opencode-cli` with no `.exe`. After a reset/relaunch the resume
+  pass returned silently with the queued chat still waiting. It now checks the
+  platform names from the main-process resolver (`opencode-cli.exe` /
+  `opencode.exe` on Windows, `opencode-cli` / `opencode` elsewhere) under
+  `app/resources` and `process.resourcesPath`.
 - **Older engine crashes on a `session_v2` database (`Database is not empty
   and has no session table`).** After a newer engine migrates the shared
   database, a bundled engine that only knows the legacy `session` table exits
