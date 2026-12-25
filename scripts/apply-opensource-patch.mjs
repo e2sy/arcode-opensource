@@ -23,6 +23,7 @@
 // `node --check` before writing.
 
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import crypto from 'node:crypto'
 import { spawnSync } from 'node:child_process'
@@ -122,6 +123,8 @@ function findEngine(pkgRoot) {
   const candidates = [
     path.join(pkgRoot, 'resources', 'opencode-cli'),
     path.join(pkgRoot, 'resources', 'opencode-cli.exe'),
+    path.join(pkgRoot, 'resources', 'opencode'),
+    path.join(pkgRoot, 'resources', 'opencode.exe'),
   ]
   return candidates.find((candidate) => fs.existsSync(candidate)) ?? null
 }
@@ -160,7 +163,7 @@ function bridgeState(mainPath) {
   if (!fs.existsSync(target)) return { state: 'missing', target }
   const current = fs.readFileSync(target, 'utf8')
   if (!current.includes(BRIDGE_MARKER)) return { state: 'stale', target }
-  return { state: 'present', target, bytes: Buffer.byteLength(current, 'utf8') }
+  return { state: 'present', target, bytes: Buffer.byteLength(current, 'utf8'), sha256: sha256(current) }
 }
 
 function shimState(mainPath) {
@@ -174,7 +177,7 @@ function shimState(mainPath) {
     // when packaging/stock-engine-service.js changes.
     const source = fs.readFileSync(SHIM_SOURCE, 'utf8')
     if (current === source) return { state: 'present', chunk, engine }
-    return { state: 'needed', chunk, engine, capable: engineSupportsServiceFlag(engine) }
+    return { state: 'needed', chunk, engine, capable: engine ? engineSupportsServiceFlag(engine) : false }
   }
   if (!engine) return { state: 'no-engine', chunk, engine }
   // The bridge answers the /_arcodeapp/egress* routes for both engine
@@ -191,7 +194,7 @@ function installBridge(mainPath, flags) {
   const syntax = syntaxCheck(source, mainPath)
   if (syntax) throw new Error(`bridge fails node --check: ${syntax}`)
   let applied = false
-  if (info.state === 'present' && info.bytes === Buffer.byteLength(source, 'utf8')) {
+  if (info.state === 'present' && info.sha256 === sha256(source)) {
     applied = false
   } else {
     if (!flags.dryRun) {
@@ -289,7 +292,7 @@ function postCheck(source) {
 }
 
 function syntaxCheck(source, mainPath) {
-  const dir = process.env.TEMP || process.env.TMP || path.dirname(mainPath)
+  const dir = os.tmpdir() || path.dirname(mainPath)
   const checkPath = path.join(dir, `arcode-main-syntax-${process.pid}.mjs`)
   fs.writeFileSync(checkPath, source, 'utf8')
   const check = spawnSync(process.execPath, ['--check', checkPath], { encoding: 'utf8' })
@@ -329,15 +332,20 @@ if (isPatched(source)) {
   let shim = null
   let bridge = null
   let shimError = null
-  try {
-    const installed = installService(mainPath, flags)
-    shim = installed.shim
-    bridge = installed.bridge
-  } catch (err) {
-    shimError = err.message
+  if (flags.check) {
+    try { shim = shimState(mainPath) } catch (err) { shim = { state: 'error', error: err.message }; shimError = err.message }
+    try { bridge = bridgeState(mainPath) } catch (err) { bridge = { state: 'error', error: err.message }; shimError = shimError || err.message }
+  } else {
+    try {
+      const installed = installService(mainPath, flags)
+      shim = installed.shim
+      bridge = installed.bridge
+    } catch (err) {
+      shimError = err.message
+    }
   }
   const syntaxError = problems.length ? null : syntaxCheck(source, mainPath)
-  const ok = problems.length === 0 && !syntaxError && !shimError
+  const ok = problems.length === 0 && !syntaxError && !shimError && shim?.state !== 'error' && bridge?.state !== 'error'
   const payload = {
     ok,
     state: ok ? 'already-patched' : 'check-failed',
@@ -413,9 +421,10 @@ if (flags.dryRun) {
   } catch (err) {
     shim = { state: 'error', error: err.message }
   }
+  const ok = shim?.state !== 'error' && bridge?.state !== 'error'
   const payload = {
-    ok: true,
-    state: 'dry-run',
+    ok,
+    state: ok ? 'dry-run' : 'dry-run-error',
     main: mainPath,
     bytesBefore: beforeBytes,
     bytesAfter: Buffer.byteLength(planned.source, 'utf8'),
@@ -433,7 +442,7 @@ if (flags.dryRun) {
     ...(shim ? ['service shim: ' + shim.state] : []),
     ...(bridge ? ['egress bridge: ' + bridge.state] : []),
   ])
-  process.exit(0)
+  process.exit(ok ? 0 : 1)
 }
 
 const problems = postCheck(planned.source)

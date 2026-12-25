@@ -11,7 +11,7 @@ import { statSync as _arcStat, openSync as _arcOpen, readSync as _arcRead, close
 import { homedir as se, tmpdir as w } from "node:os";
 import T from "node:path";
 import { DatabaseSync as ce } from "node:sqlite";
-import { spawn as _arcSpawn, execSync as _execSync } from "node:child_process";
+import { spawn as _arcSpawn, execSync as _execSync, execFileSync as _execFileSync } from "node:child_process";
 import * as _arcOs from "node:os";
 import * as _arcHttp from "node:http";
 import * as _arcNet from "node:net";
@@ -158,11 +158,60 @@ function _arcWarpProxyConnect(port, host, targetPort, timeoutMs = 12000) {
 let _arcProxySrv = null;
 let _arcProxyPort = 0;
 let _arcProxyStarting = false;
+let _arcOwnedProxyUrl = "";
+let _arcPrevProxyEnv = {};
+let _arcPrevNoProxyPresent = {};
+let _arcAddedNoProxyEntries = [];
+let _arcOwnedSvcProxyUrl = "";
+let _arcPrevSvcProxyEnv = {};
+let _arcPrevSvcNoProxyPresent = {};
+let _arcAddedSvcNoProxyEntries = [];
+let _arcInstallTimer = null;
+let _arcBootResumeTimer = null;
+let _arcShutdownRegistered = false;
+const _arcLoopbackBypass = ["127.0.0.1", "localhost", "::1"];
 const _arcProxyKeys = ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"];
-// Any loopback HTTP proxy URL this engine could have advertised. Matching
-// values are ours to clear; a dead one is what produced ECONNREFUSED.
+// Any loopback HTTP proxy URL this engine could have advertised. Kept for
+// verify.ps1 parity; ownership deletion only touches _arcOwnedProxyUrl.
 function _arcLoopbackProxyRe(value) {
   return /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\]):\d+\/?$/i.test(String(value || "").trim());
+}
+function _arcMergeNoProxy(raw) {
+  const existing = String(raw || "").split(",").map((s) => s.trim()).filter(Boolean);
+  const seen = new Set(existing.map((s) => s.toLowerCase()));
+  const added = [];
+  for (const entry of _arcLoopbackBypass) {
+    if (!seen.has(entry.toLowerCase())) {
+      existing.push(entry);
+      seen.add(entry.toLowerCase());
+      added.push(entry);
+    }
+  }
+  return { value: existing.join(","), added };
+}
+function _arcRemoveNoProxy(raw, added) {
+  if (!added || !added.length) return String(raw || "");
+  const drop = new Set(added.map((s) => s.toLowerCase()));
+  return String(raw || "").split(",").map((s) => s.trim()).filter((s) => s && !drop.has(s.toLowerCase())).join(",");
+}
+function _arcStripHopByHop(headers) {
+  const out = { ...headers };
+  const conn = String(out.connection || "").split(",").map((s) => s.trim().toLowerCase()).filter(Boolean);
+  for (const h of [
+    "connection",
+    "proxy-connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+    ...conn,
+  ]) {
+    delete out[h];
+  }
+  return out;
 }
 function _arcProxyLive() {
   return !!(_arcProxySrv && _arcProxyPort > 0 && _arcProxySrv.listening);
@@ -173,18 +222,77 @@ function _arcApplyProxyEnv() {
     return false;
   }
   const url = "http://127.0.0.1:" + _arcProxyPort;
+  if (_arcOwnedProxyUrl !== url) {
+    if (!_arcOwnedProxyUrl) {
+      _arcPrevProxyEnv = {};
+      for (const k of _arcProxyKeys) {
+        _arcPrevProxyEnv[k] = Object.prototype.hasOwnProperty.call(process.env, k) ? process.env[k] : undefined;
+      }
+      _arcPrevNoProxyPresent = {
+        NO_PROXY: Object.prototype.hasOwnProperty.call(process.env, "NO_PROXY"),
+        no_proxy: Object.prototype.hasOwnProperty.call(process.env, "no_proxy"),
+      };
+    }
+    _arcOwnedProxyUrl = url;
+  }
   for (const k of _arcProxyKeys) process.env[k] = url;
-  process.env.NO_PROXY = "127.0.0.1,localhost,::1";
-  process.env.no_proxy = process.env.NO_PROXY;
+  const merged = _arcMergeNoProxy(process.env.NO_PROXY || process.env.no_proxy || "");
+  if (merged.added.length) {
+    const seenAdded = new Set(_arcAddedNoProxyEntries.map((s) => s.toLowerCase()));
+    for (const e of merged.added) {
+      if (!seenAdded.has(e.toLowerCase())) _arcAddedNoProxyEntries.push(e);
+    }
+  }
+  process.env.NO_PROXY = merged.value;
+  process.env.no_proxy = merged.value;
   return true;
 }
 function _arcClearProxyEnv() {
-  for (const k of _arcProxyKeys) {
-    if (_arcLoopbackProxyRe(process.env[k])) delete process.env[k];
+  const owned = _arcOwnedProxyUrl;
+  if (owned) {
+    for (const k of _arcProxyKeys) {
+      if (process.env[k] === owned) {
+        const prev = _arcPrevProxyEnv[k];
+        if (prev !== undefined) process.env[k] = prev;
+        else delete process.env[k];
+      }
+    }
   }
-  for (const k of ["NO_PROXY", "no_proxy"]) {
-    if (process.env[k] === "127.0.0.1,localhost,::1") delete process.env[k];
+  if (_arcAddedNoProxyEntries.length) {
+    for (const k of ["NO_PROXY", "no_proxy"]) {
+      if (!Object.prototype.hasOwnProperty.call(process.env, k)) continue;
+      const next = _arcRemoveNoProxy(process.env[k], _arcAddedNoProxyEntries);
+      if (next) process.env[k] = next;
+      else if (!_arcPrevNoProxyPresent[k]) delete process.env[k];
+      else process.env[k] = "";
+    }
   }
+  _arcOwnedProxyUrl = "";
+  _arcPrevProxyEnv = {};
+  _arcPrevNoProxyPresent = {};
+  _arcAddedNoProxyEntries = [];
+}
+function _arcShutdown() {
+  if (_arcInstallTimer) { clearTimeout(_arcInstallTimer); _arcInstallTimer = null; }
+  if (_arcBootResumeTimer) { clearTimeout(_arcBootResumeTimer); _arcBootResumeTimer = null; }
+  if (_arcKeepTimer) { clearInterval(_arcKeepTimer); _arcKeepTimer = null; }
+  if (_arcGuardTimer) { clearInterval(_arcGuardTimer); _arcGuardTimer = null; }
+  if (_arcAutoRetryTimer) { clearTimeout(_arcAutoRetryTimer); _arcAutoRetryTimer = null; }
+  const srv = _arcProxySrv;
+  _arcProxySrv = null;
+  _arcProxyPort = 0;
+  _arcProxyStarting = false;
+  if (srv) {
+    try { srv.closeAllConnections?.(); } catch {}
+    try { srv.close(); } catch {}
+  }
+  _arcClearProxyEnv();
+  _arcServiceJson();
+}
+function _arcEnsureShutdownHook() {
+  if (_arcShutdownRegistered) return;
+  _arcShutdownRegistered = true;
+  try { g.once("will-quit", _arcShutdown); } catch {}
 }
 function _arcTcpConnect(opts, timeoutMs = 12000) {
   return new Promise((resolve, reject) => {
@@ -230,33 +338,147 @@ function _arcDial(host, port) {
   });
 }
 function _arcStartEgressProxy() {
-  if (_arcProxySrv) { _arcApplyProxyEnv(); return _arcProxyPort; }
+  if (_arcProxyLive()) { _arcApplyProxyEnv(); return _arcProxyPort; }
   if (_arcProxyStarting) return _arcProxyPort;
   _arcProxyStarting = true;
   const srv = _arcHttp.createServer((req, res) => {
-    try { res.writeHead(405); res.end(); } catch {}
+    let target;
+    try {
+      target = new URL(String(req.url || ""));
+    } catch {
+      try { res.writeHead(400, { "Content-Type": "text/plain" }); res.end("Bad Request"); } catch {}
+      return;
+    }
+    if (target.protocol !== "http:") {
+      try { res.writeHead(400, { "Content-Type": "text/plain" }); res.end("Bad Request"); } catch {}
+      return;
+    }
+    const host = target.hostname.startsWith("[") && target.hostname.endsWith("]")
+      ? target.hostname.slice(1, -1)
+      : target.hostname;
+    const port = target.port ? Number(target.port) : 80;
+    if (!host || !Number.isInteger(port) || port < 1 || port > 65535) {
+      try { res.writeHead(400, { "Content-Type": "text/plain" }); res.end("Bad Request"); } catch {}
+      return;
+    }
+    let aborted = false;
+    let upReq = null;
+    let upRes = null;
+    let upSock = null;
+    const onClientAbort = () => {
+      if (res.writableEnded) return;
+      aborted = true;
+      try { upReq?.destroy(); } catch {}
+      try { upRes?.destroy(); } catch {}
+      try { upSock?.destroy(); } catch {}
+    };
+    req.on("aborted", onClientAbort);
+    req.on("error", onClientAbort);
+    res.on("close", onClientAbort);
+    const fail502 = () => {
+      if (aborted || res.destroyed || res.writableEnded) return;
+      try {
+        if (!res.headersSent) {
+          res.writeHead(502, { "Content-Type": "text/plain" });
+          res.end("Bad Gateway");
+        } else {
+          res.destroy();
+        }
+      } catch {
+        try { res.destroy(); } catch {}
+      }
+    };
+    (async () => {
+      try {
+        upSock = await _arcDial(host, port);
+      } catch {
+        fail502();
+        return;
+      }
+      if (aborted || res.destroyed) {
+        try { upSock.destroy(); } catch {}
+        return;
+      }
+      const headers = _arcStripHopByHop(req.headers);
+      headers.host = target.host;
+      upReq = _arcHttp.request({
+        protocol: "http:",
+        hostname: host,
+        port,
+        path: `${target.pathname}${target.search}`,
+        method: req.method,
+        headers,
+        agent: false,
+        createConnection: () => upSock,
+      }, (incoming) => {
+        upRes = incoming;
+        if (aborted || res.destroyed) {
+          try { incoming.destroy(); } catch {}
+          return;
+        }
+        incoming.on("error", fail502);
+        try {
+          if (!res.headersSent) {
+            res.writeHead(incoming.statusCode || 502, incoming.statusMessage, _arcStripHopByHop(incoming.headers));
+          }
+          incoming.pipe(res);
+        } catch {
+          fail502();
+        }
+      });
+      upReq.on("error", fail502);
+      try {
+        req.pipe(upReq);
+      } catch {
+        try { upReq.destroy(); } catch {}
+        fail502();
+      }
+    })();
   });
   srv.on("connect", (req, client, head) => {
-    const m = /^\[?([^\]\s]+)\]?:(\d+)$/.exec(String(req.url || ""));
-    if (!m) { try { client.destroy(); } catch {}; return; }
-    const host = m[1];
-    const port = Number(m[2]) || 443;
     let closed = false;
-    const drop = () => { if (closed) return; closed = true; try { client.destroy(); } catch {}; };
+    let up = null;
+    const drop = () => {
+      if (closed) return;
+      closed = true;
+      try { up?.destroy(); } catch {}
+      try { client.destroy(); } catch {}
+    };
+    const replyAndClose = (status) => {
+      try {
+        if (!closed && client.writable && !client.destroyed) {
+          client.end(`HTTP/1.1 ${status}\r\n\r\n`);
+          const t = setTimeout(drop, 5000);
+          t.unref?.();
+          return;
+        }
+      } catch {}
+      drop();
+    };
+    client.on("error", drop);
+    client.on("close", drop);
+    const m = /^(?:\[([^\]]+)\]|([^:\s]+)):(\d+)$/.exec(String(req.url || "").trim());
+    const host = m ? (m[1] || m[2] || "").trim() : "";
+    const port = m ? Number(m[3]) : NaN;
+    if (!m || !host || !Number.isInteger(port) || port < 1 || port > 65535) {
+      replyAndClose("400 Bad Request");
+      return;
+    }
     (async () => {
-      let up = null;
       try { up = await _arcDial(host, port); }
-      catch { drop(); return; }
-      if (closed) { try { up.destroy(); } catch {}; return; }
+      catch { replyAndClose("502 Bad Gateway"); return; }
+      if (closed) {
+        up.on("error", () => {});
+        try { up.destroy(); } catch {}
+        return;
+      }
+      up.on("error", drop);
+      up.on("close", drop);
       try {
         client.write("HTTP/1.1 200 Connection Established\r\nProxy-Agent: Arcode\r\n\r\n");
         if (head && head.length) up.write(head);
         up.pipe(client);
         client.pipe(up);
-        up.on("error", drop);
-        client.on("error", drop);
-        up.on("close", drop);
-        client.on("close", drop);
       } catch { drop(); }
     })();
   });
@@ -284,9 +506,15 @@ function _arcStartEgressProxy() {
     try {
       srv.listen(ports[i], "127.0.0.1", () => {
         srv.removeListener("error", onError);
+        const addr = srv.address();
+        if (!addr || typeof addr !== "object" || !addr.port) {
+          _arcProxyStarting = false;
+          try { srv.close(); } catch {}
+          return;
+        }
         _arcProxyStarting = false;
         _arcProxySrv = srv;
-        _arcProxyPort = srv.address().port;
+        _arcProxyPort = addr.port;
         _arcApplyProxyEnv();
         _arcServiceJson();
       });
@@ -299,8 +527,7 @@ function _arcStartEgressProxy() {
   return _arcProxyPort;
 }
 function _arcRestartEgressProxy() {
-  _arcApplyProxyEnv();
-  if (_arcProxyLive()) return _arcProxyPort;
+  if (_arcProxyLive()) { _arcApplyProxyEnv(); return _arcProxyPort; }
   return _arcStartEgressProxy();
 }
 
@@ -329,6 +556,7 @@ function _arcAutoResume() {
   if (!cli) return;
   let home = "";
   try { home = g.getPath("home"); } catch {}
+  let spawned = 0;
   for (const sess of data.sessions.slice(0, 3)) {
     if (!sess || !sess.id) continue;
     try {
@@ -340,10 +568,14 @@ function _arcAutoResume() {
         windowsHide: true,
         env: process.env,
       });
+      child.on("error", () => {});
       child.unref();
+      spawned += 1;
     } catch {}
   }
-  try { S(_arcResumeFile(), { force: true }); } catch {}
+  if (spawned > 0) {
+    try { S(_arcResumeFile(), { force: true }); } catch {}
+  }
 }
 
 
@@ -353,9 +585,9 @@ function _arcAutoRestart() {
   if (_arcRestarting) return;
   _arcRestarting = true;
   setTimeout(() => {
-    _arcClearProxyEnv();
+    _arcShutdown();
     try { g.relaunch(); } catch {}
-    try { g.exit(0); } catch {}
+    try { g.quit(); } catch {}
   }, 1500);
 }
 let _arcRestarting = false;
@@ -855,6 +1087,7 @@ function _arcQuotaHit(text) {
 // Mirror the active lane into the CLI service config so anything reading it
 // (the bundled service, the CLI, plugins) inherits the same egress.
 function _arcServiceJson() {
+  if (process.env.OPENCODE_DESKTOP_TEST_ROOT) return false;
   try {
     const dir = T.join(se(), ".config", "opencode");
     const file = T.join(dir, "service.json");
@@ -864,20 +1097,64 @@ function _arcServiceJson() {
     try { cfg = JSON.parse(y(file, "utf8")) || {}; } catch { cfg = {}; }
     if (typeof cfg !== "object") cfg = {};
     const env = cfg.env && typeof cfg.env === "object" ? cfg.env : {};
+    let changed = false;
     if (live) {
       const url = "http://127.0.0.1:" + _arcProxyPort;
+      if (_arcOwnedSvcProxyUrl !== url) {
+        if (!_arcOwnedSvcProxyUrl) {
+          _arcPrevSvcProxyEnv = {};
+          for (const k of _arcProxyKeys) {
+            _arcPrevSvcProxyEnv[k] = Object.prototype.hasOwnProperty.call(env, k) ? env[k] : undefined;
+          }
+          _arcPrevSvcNoProxyPresent = {
+            NO_PROXY: Object.prototype.hasOwnProperty.call(env, "NO_PROXY"),
+            no_proxy: Object.prototype.hasOwnProperty.call(env, "no_proxy"),
+          };
+        }
+        _arcOwnedSvcProxyUrl = url;
+      }
       for (const k of _arcProxyKeys) env[k] = url;
-      env.NO_PROXY = "127.0.0.1,localhost,::1";
-      env.no_proxy = env.NO_PROXY;
+      const merged = _arcMergeNoProxy(env.NO_PROXY || env.no_proxy || "");
+      if (merged.added.length) {
+        const seenAdded = new Set(_arcAddedSvcNoProxyEntries.map((s) => s.toLowerCase()));
+        for (const e of merged.added) {
+          if (!seenAdded.has(e.toLowerCase())) _arcAddedSvcNoProxyEntries.push(e);
+        }
+      }
+      env.NO_PROXY = merged.value;
+      env.no_proxy = merged.value;
+      changed = true;
     } else {
-      // Never publish a loopback proxy URL nothing is listening on.
-      for (const k of _arcProxyKeys) {
-        if (_arcLoopbackProxyRe(env[k])) delete env[k];
+      // Never delete loopback proxy URLs that this engine did not write.
+      const owned = _arcOwnedSvcProxyUrl;
+      if (owned) {
+        for (const k of _arcProxyKeys) {
+          if (env[k] === owned) {
+            const prev = _arcPrevSvcProxyEnv[k];
+            if (prev !== undefined) env[k] = prev;
+            else delete env[k];
+            changed = true;
+          }
+        }
       }
-      for (const k of ["NO_PROXY", "no_proxy"]) {
-        if (env[k] === "127.0.0.1,localhost,::1") delete env[k];
+      if (_arcAddedSvcNoProxyEntries.length) {
+        for (const k of ["NO_PROXY", "no_proxy"]) {
+          if (!Object.prototype.hasOwnProperty.call(env, k)) continue;
+          const next = _arcRemoveNoProxy(env[k], _arcAddedSvcNoProxyEntries);
+          if (next !== env[k]) {
+            if (next) env[k] = next;
+            else if (!_arcPrevSvcNoProxyPresent[k]) delete env[k];
+            else env[k] = "";
+            changed = true;
+          }
+        }
       }
+      _arcOwnedSvcProxyUrl = "";
+      _arcPrevSvcProxyEnv = {};
+      _arcPrevSvcNoProxyPresent = {};
+      _arcAddedSvcNoProxyEntries = [];
     }
+    if (!changed) return live;
     cfg.env = env;
     oe(dir, { recursive: true });
     C(file, JSON.stringify(cfg, null, 2), "utf8");
@@ -885,32 +1162,46 @@ function _arcServiceJson() {
   } catch { return false; }
 }
 
-// Outbound kill-switch: the CLI may reach loopback only. Public ranges are
-// blocked at the OS layer, so nothing can slip past the lane.
+// Outbound kill-switch (opt-in only via ARCODE_LEAKGUARD_FIREWALL=1): the CLI
+// may reach loopback only. Disabled by default so unelevated installs never
+// strand the CLI offline permanently.
 function _arcFirewall() {
   if (process.platform !== "win32") return false;
+  if (process.env.ARCODE_LEAKGUARD_FIREWALL !== "1") return false;
   try {
     const cli = _arcCliPath();
     if (!cli) return false;
     const name = "Arcode-LeakGuard-CLI";
     const ranges = "0.0.0.0-9.255.255.255,11.0.0.0-126.255.255.255,128.0.0.0-172.15.255.255,172.32.0.0-192.167.255.255,192.169.0.0-255.255.255.255,2000::/3";
-    const add = `netsh advfirewall firewall add rule name="${name}" dir=out action=block program="${cli}" remoteip=${ranges} profile=any enable=yes`;
+    const addArgs = [
+      "advfirewall", "firewall", "add", "rule",
+      `name=${name}`,
+      "dir=out",
+      "action=block",
+      `program=${cli}`,
+      `remoteip=${ranges}`,
+      "profile=any",
+      "enable=yes",
+    ];
     let present = false;
     try {
-      const out = _execSync(`netsh advfirewall firewall show rule name="${name}"`, { encoding: "utf8", timeout: 8000, windowsHide: true });
+      const out = _execFileSync("netsh", ["advfirewall", "firewall", "show", "rule", `name=${name}`], { encoding: "utf8", timeout: 8000, windowsHide: true });
       present = out.includes(name);
     } catch {}
     if (present) return true;
     try {
-      _execSync(add, { stdio: "ignore", timeout: 15000, windowsHide: true });
+      _execFileSync("netsh", addArgs, { stdio: "ignore", timeout: 15000, windowsHide: true });
       return true;
     } catch {}
     // The app runs unelevated; the rule needs one admin consent, once.
     if (_arcFwAsked) return false;
     _arcFwAsked = true;
     try {
-      const inner = add.replace(/"/g, '`"');
-      _execSync(`powershell -NoProfile -ExecutionPolicy Bypass -Command "Start-Process netsh -Verb RunAs -WindowStyle Hidden -ArgumentList 'advfirewall firewall add rule name=${name} dir=out action=block program=${cli} remoteip=${ranges} profile=any enable=yes'"`, { stdio: "ignore", timeout: 20000, windowsHide: true });
+      const psQuote = (s) => "'" + String(s).replace(/'/g, "''") + "'";
+      const winArg = (a) => /[\s"]/.test(a) ? `"${a.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1')}"` : a;
+      const argList = addArgs.map((a) => psQuote(winArg(a))).join(",");
+      const script = `$p = Start-Process -FilePath 'netsh' -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ArgumentList @(${argList}); exit $p.ExitCode`;
+      _execFileSync("powershell", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script], { stdio: "ignore", timeout: 30000, windowsHide: true });
       return true;
     } catch { return false; }
   } catch { return false; }
@@ -921,8 +1212,14 @@ function _arcAutostart() {
   try {
     const exe = g.getPath("exe");
     if (!exe) return false;
-    const ps = `New-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' -Name 'Arcode' -Value '"${exe}"' -PropertyType String -Force | Out-Null`;
-    _execSync(`powershell -NoProfile -ExecutionPolicy Bypass -Command "${ps}"`, { stdio: "ignore", timeout: 10000, windowsHide: true });
+    _execFileSync("reg.exe", [
+      "add",
+      "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+      "/v", "Arcode",
+      "/t", "REG_SZ",
+      "/d", `"${exe}"`,
+      "/f",
+    ], { stdio: "ignore", timeout: 10000, windowsHide: true });
     return true;
   } catch { return false; }
 }
@@ -1016,8 +1313,7 @@ function _arcRebindProxy() {
   // The listener is address-agnostic and each CONNECT dial reads the current
   // WARP IPv6 source. Keep the same socket bound so no request lands on a
   // closed port between teardown and rebind.
-  _arcApplyProxyEnv();
-  if (_arcProxyLive()) return _arcProxyPort;
+  if (_arcProxyLive()) { _arcApplyProxyEnv(); return _arcProxyPort; }
   return _arcStartEgressProxy();
 }
 
@@ -1046,9 +1342,12 @@ async function _arcKeeperTick() {
     // Keep the loopback listener bound even while WARP has no lane; the
     // CONNECT dial falls back to a direct dial, so the advertised proxy URL
     // is always reachable and no dead port is left in the environment.
-    if (!_arcProxyLive()) _arcStartEgressProxy();
-    _arcApplyProxyEnv();
-    _arcServiceJson();
+    if (_arcProxyLive()) {
+      _arcApplyProxyEnv();
+      _arcServiceJson();
+    } else {
+      _arcStartEgressProxy();
+    }
     if (!v6) return;
     const st = _arcReadState();
     if (st.laneV6 !== v6) {
@@ -1080,7 +1379,7 @@ async function _arcRunAutoReset() {
     if (r && r.ok) {
       _arcAutoRetries = 0;
       _arcRebindProxy();
-      _arcServiceJson();
+      if (_arcProxyLive()) _arcServiceJson();
       executeResetLimit();
       _arcAutoRestart();
       return;
@@ -1123,7 +1422,8 @@ async function _arcGuardTick() {
 }
 
 function _arcInstallAll() {
-  setTimeout(() => {
+  _arcInstallTimer = setTimeout(() => {
+    _arcInstallTimer = null;
     try { _arcRetireLegacy(); } catch {}
     try { _arcServiceJson(); } catch {}
     try { _arcFirewall(); } catch {}
@@ -1143,7 +1443,11 @@ function _arcBackend() {
   const cands = [];
   try { cands.push(T.join(g.getPath("userData"), "opencode", "service-local.json")); } catch {}
   try { cands.push(T.join(g.getPath("userData"), "opencode", "service.json")); } catch {}
-  try { cands.push(T.join(process.env.XDG_STATE_HOME || T.join(se(), ".local", "state"), "opencode", "service.json")); } catch {}
+  if (!process.env.OPENCODE_DESKTOP_TEST_ROOT) {
+    try { cands.push(T.join(process.env.XDG_STATE_HOME || T.join(se(), ".local", "state"), "opencode", "service.json")); } catch {}
+  } else if (process.env.XDG_STATE_HOME) {
+    try { cands.push(T.join(process.env.XDG_STATE_HOME, "opencode", "service.json")); } catch {}
+  }
   for (const f of cands) {
     try {
       const st = JSON.parse(y(f, "utf8"));
@@ -1155,39 +1459,71 @@ function _arcBackend() {
   return { ok: false, url: "", password: "" };
 }
 
+function _arcAllowedSender(e) {
+  const raw = e?.senderFrame?.url;
+  if (!raw) return false;
+  let u;
+  try { u = new URL(raw); } catch { return false; }
+  if (u.protocol === "oc:" && u.host === "renderer") return true;
+  if (u.protocol === "file:") return true;
+  const dev = !g.isPackaged ? process.env.ELECTRON_RENDERER_URL : "";
+  if (dev) {
+    try { if (u.origin === new URL(dev).origin) return true; } catch {}
+  }
+  return false;
+}
+
 function _arcRegisterHandlers() {
-  ee.handle("opencode:reset-limit", async (e) => executeResetLimit());
-  ee.handle("opencode:reload-window", (e) => { e.sender.reload(); return true; });
+  ee.handle("opencode:reset-limit", async (e) => {
+    if (!_arcAllowedSender(e)) return { success: false, steps: ["unauthorized sender"] };
+    return executeResetLimit();
+  });
+  ee.handle("opencode:reload-window", (e) => {
+    if (!_arcAllowedSender(e)) return false;
+    e.sender.reload();
+    return true;
+  });
   ee.handle("opencode:get-info", (e) => {
+    if (!_arcAllowedSender(e)) return null;
     let updaterId = "unknown";
     try { const p = T.join(g.getPath("userData"), ".updaterId"); if (ae(p)) updaterId = y(p, "utf8").trim(); } catch {}
     return { version: g.isPackaged ? g.getVersion() : process.env.OPENCODE_VERSION ?? g.getVersion(), updaterId: updaterId, userData: g.getPath("userData") };
   });
-  ee.handle("opencode:infinite-rotate", async () => {
-    try { return await _arcRotateWarp(); } catch (e) { return { ok: false, error: e && e.message ? e.message : String(e) }; }
+  ee.handle("opencode:infinite-rotate", async (e) => {
+    if (!_arcAllowedSender(e)) return { ok: false, error: "unauthorized sender" };
+    try { return await _arcRotateWarp(); } catch (err) { return { ok: false, error: err && err.message ? err.message : String(err) }; }
   });
-  ee.handle("opencode:infinite-status", async () => {
+  ee.handle("opencode:infinite-status", async (e) => {
+    if (!_arcAllowedSender(e)) return { ip: "", hops: 0, lastHop: 0, rotating: false, auto: false };
     const st = _arcReadState();
     const ip = (await _arcEgressIp(4000)) || st.current || "";
     return { ip, hops: Number(st.hops || 0), lastHop: Number(st.lastHop || 0), rotating: _arcRotating, auto: !!st.auto };
   });
-  ee.handle("opencode:infinite-clean", async () => executeResetLimit());
+  ee.handle("opencode:infinite-clean", async (e) => {
+    if (!_arcAllowedSender(e)) return { success: false, steps: ["unauthorized sender"] };
+    return executeResetLimit();
+  });
   ee.handle("opencode:infinite-set-auto", (e, on) => {
+    if (!_arcAllowedSender(e)) return { ok: false, auto: false };
     const st = _arcReadState();
     st.auto = !!on;
     _arcWriteState(st);
     _arcDisableExternalGuard();
     return { ok: true, auto: !!on };
   });
-  ee.handle("opencode:restart-app", () => {
+  ee.handle("opencode:restart-app", (e) => {
+    if (!_arcAllowedSender(e)) return { ok: false };
     setTimeout(() => {
-      _arcClearProxyEnv();
+      _arcShutdown();
       try { g.relaunch(); } catch {}
-      g.exit(0);
+      try { g.quit(); } catch {}
     }, 250);
     return { ok: true };
   });
-  ee.handle("arcode:backend", async () => _arcBackend());
+  ee.handle("arcode:backend", async (e) => {
+    if (!_arcAllowedSender(e)) return { ok: false, url: "", password: "" };
+    return _arcBackend();
+  });
 }
 
 // Keep the bundled CLI's own egress/WARP manager switched off. Defaults are
@@ -1217,13 +1553,14 @@ let _arcBooted = false;
 export function arcBoot() {
   if (_arcBooted) return;
   _arcBooted = true;
-  _arcCliEgressOff();
+  _arcEnsureShutdownHook();
   try { _arcRegisterHandlers(); } catch {}
   if (process.env.OPENCODE_DESKTOP_TEST_ROOT) {
     // Isolated UI test harness: never touch the live desktop's CLI process,
     // WARP client, autostart key, firewall or user data.
     return;
   }
+  _arcCliEgressOff();
   // Respect the installed WARP lane: WarpProxy/MASQUE is serviced through the
   // local proxy port, full tunnel through the WARP IPv6 source.
   try {
@@ -1236,7 +1573,8 @@ export function arcBoot() {
   } catch {}
   _arcStartEgressProxy();
   _arcInstallAll();
-  setTimeout(() => {
+  _arcBootResumeTimer = setTimeout(() => {
+    _arcBootResumeTimer = null;
     _arcStuckRescue();
     _arcAutoResume();
   }, 7000);

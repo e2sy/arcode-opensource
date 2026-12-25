@@ -11,7 +11,8 @@
 [CmdletBinding()]
 param(
     [string]$Root = '',
-    [string]$Out = ''
+    [string]$Out = '',
+    [switch]$RequireCompiler
 )
 
 $ErrorActionPreference = 'Stop'
@@ -30,18 +31,26 @@ function Find-Tool([string]$Name) {
     return $null
 }
 
+$src = Join-Path $Root 'launcher\windows\arcode.c'
+if (-not (Test-Path -LiteralPath $src)) { throw "missing launcher source: $src" }
+
 $cc = Find-Tool 'clang.exe'
 if (-not $cc) { $cc = Find-Tool 'gcc.exe' }
 if (-not $cc) {
-    if (Test-Path -LiteralPath $Out) {
-        Write-Host ("no C compiler found; keeping existing launcher {0}" -f $Out)
-        exit 0
+    if ($RequireCompiler) {
+        throw 'No C compiler found (clang.exe or gcc.exe required; -RequireCompiler specified)'
     }
-    throw 'No C compiler found (clang.exe or gcc.exe required)'
+    if (-not (Test-Path -LiteralPath $Out)) {
+        throw "No C compiler found (clang.exe or gcc.exe required) and launcher is missing: $Out"
+    }
+    $srcTime = (Get-Item -LiteralPath $src).LastWriteTimeUtc
+    $outTime = (Get-Item -LiteralPath $Out).LastWriteTimeUtc
+    if ($outTime -lt $srcTime) {
+        throw "No C compiler found (clang.exe or gcc.exe required) and existing launcher $Out is older than $src"
+    }
+    Write-Warning ("no C compiler found; keeping existing launcher {0}" -f $Out)
+    exit 0
 }
-
-$src = Join-Path $Root 'launcher\windows\arcode.c'
-if (-not (Test-Path -LiteralPath $src)) { throw "missing launcher source: $src" }
 
 $outDir = Split-Path -Parent $Out
 if (-not (Test-Path -LiteralPath $outDir)) { New-Item -ItemType Directory -Force -Path $outDir | Out-Null }
@@ -57,7 +66,11 @@ try {
         Push-Location $Root
         try {
             & $windres -i 'launcher\windows\arcode.rc' -O coff -o $res
-            if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $res)) { $extra += $res }
+            if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $res)) {
+                $extra += $res
+            } else {
+                Write-Warning ("windres failed (exit code {0}); building launcher without embedded resources" -f $LASTEXITCODE)
+            }
         } finally {
             Pop-Location
         }

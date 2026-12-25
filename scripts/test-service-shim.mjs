@@ -152,10 +152,86 @@ await checkAsync('discover reuses a live, reachable service', async () => {
   }
 })
 
+await checkAsync('ensure deduplicates per state file and isolates distinct files', async () => {
+  const dir = path.join(root, 'concurrent-bridge')
+  await fsp.mkdir(dir, { recursive: true })
+  const countFile = path.join(dir, 'starts.log')
+  const fakeBridge = path.join(dir, 'fake-bridge.mjs')
+  await fsp.writeFile(fakeBridge, [
+    "import fs from 'node:fs'",
+    "import http from 'node:http'",
+    `const countFile = ${JSON.stringify(countFile)}`,
+    "const stateIdx = process.argv.indexOf('--state')",
+    "const stateFile = stateIdx >= 0 ? process.argv[stateIdx + 1] : 'unknown'",
+    "fs.appendFileSync(countFile, stateFile + '\\n')",
+    "const srv = http.createServer((req, res) => { res.writeHead(200); res.end('ok') })",
+    "setTimeout(() => srv.listen(0, '127.0.0.1', () => console.log('arcode-open-source: local egress bridge listening on http://127.0.0.1:' + srv.address().port)), 150)",
+    "process.on('SIGTERM', () => process.exit(0))",
+  ].join('\n'), 'utf8')
+
+  const fileA = path.join(dir, 'a', 'service.json')
+  const fileB = path.join(dir, 'b', 'service.json')
+  try {
+    const [a1, a2, b1] = await Promise.all([
+      shim.ensure({ file: fileA, version: '1', command: ['ignored'], bridge: fakeBridge }),
+      shim.ensure({ file: fileA, version: '1', command: ['ignored'], bridge: fakeBridge }),
+      shim.ensure({ file: fileB, version: '1', command: ['ignored'], bridge: fakeBridge }),
+    ])
+    assert(a1.url === a2.url, 'same state file did not share in-flight ensure')
+    assert(a1.url !== b1.url, 'distinct state files were collapsed into one ensure')
+    const lines = (await fsp.readFile(countFile, 'utf8')).trim().split(/\r?\n/).filter(Boolean)
+    assert(lines.length === 2, `expected 2 spawned bridges (one per file), got ${lines.length}`)
+    return `${lines.length} starts for 3 calls across 2 files`
+  } finally {
+    await shim.stop({ file: fileA }).catch(() => undefined)
+    await shim.stop({ file: fileB }).catch(() => undefined)
+  }
+})
+
+await checkAsync('ensure captures split-chunk (reused pid N)', async () => {
+  const dir = path.join(root, 'split-reuse')
+  await fsp.mkdir(dir, { recursive: true })
+  const fakeBridge = path.join(dir, 'split-bridge.mjs')
+  await fsp.writeFile(fakeBridge, [
+    "process.stdout.write('arcode-open-source: local egress bridge listening on http://127.0.0.1:4321')",
+    "setTimeout(() => { process.stdout.write(' (reused pid 424242)\\n'); process.exit(0) }, 60)",
+  ].join('\n'), 'utf8')
+  const file = path.join(dir, 'nested', 'service.json')
+  const ep = await shim.ensure({ file, version: '1', command: ['ignored'], bridge: fakeBridge })
+  assert(ep.url === 'http://127.0.0.1:4321', `unexpected url=${ep.url}`)
+  const state = JSON.parse(await fsp.readFile(file, 'utf8'))
+  assert(state.pid === 424242, `expected reused pid 424242, got ${state.pid}`)
+  await fsp.rm(file, { force: true }).catch(() => undefined)
+  return `captured reused pid ${state.pid} and created parent dir`
+})
+
 if (process.platform === 'win32') {
   results.push({ name: 'ensure/stop against a stub engine', ok: true, detail: 'skipped on win32' })
   if (!json) console.log('  [skip] ensure/stop against a stub engine (win32)')
 } else {
+  await checkAsync('ensure creates missing parent dir in no-bridge fallback', async () => {
+    const dir = path.join(root, 'nobridge')
+    fs.mkdirSync(dir, { recursive: true })
+    const stub = path.join(dir, 'opencode-cli')
+    fs.writeFileSync(stub, [
+      '#!/usr/bin/env node',
+      "const http = require('node:http')",
+      "const srv = http.createServer((req, res) => { res.writeHead(200); res.end('ok') })",
+      "srv.listen(0, '127.0.0.1', () => console.log('listening on http://127.0.0.1:' + srv.address().port))",
+      '',
+    ].join('\n'), { mode: 0o755 })
+    fs.chmodSync(stub, 0o755)
+    const file = path.join(dir, 'deep', 'missing', 'service.json')
+    try {
+      const ep = await shim.ensure({ file, version: '1', command: [stub, '--no-bridge'] })
+      assert(/^http:\/\/127\.0\.0\.1:\d+$/.test(ep.url), `url=${ep.url}`)
+      assert(fs.existsSync(file), 'service.json not written')
+      return ep.url
+    } finally {
+      await shim.stop({ file }).catch(() => undefined)
+    }
+  })
+
   await checkAsync('ensure/stop against a stub engine', async () => {
     const dir = path.join(root, 'stub')
     fs.mkdirSync(dir, { recursive: true })
@@ -205,19 +281,24 @@ if (process.platform === 'win32') {
     assert(state.version === '9.9.9', `state version=${state.version}`)
     assert(typeof state.pid === 'number' && state.pid > 0, 'state pid missing')
 
+    let enginePid = null
+    try {
+      const lock = JSON.parse(fs.readFileSync(path.join(path.dirname(file), 'bridge.json'), 'utf8'))
+      if (Number.isInteger(lock?.enginePid) && lock.enginePid > 0) enginePid = lock.enginePid
+    } catch {}
+    assert(enginePid > 0, 'bridge.json missing enginePid')
+
     const reuse = await shim.discover({ file })
     assert(reuse?.url === endpoint.url, 'discover did not reuse the recorded service')
 
     await shim.stop({ file })
     assert(!fs.existsSync(file), 'state file survived stop')
-    let alive = true
-    try {
-      process.kill(state.pid, 0)
-    } catch {
-      alive = false
+    const isPidAlive = (pid) => {
+      try { process.kill(pid, 0); return true } catch { return false }
     }
-    assert(!alive, `stub engine ${state.pid} still running`)
-    return `pid ${state.pid} reaped`
+    assert(!isPidAlive(state.pid), `bridge pid ${state.pid} still running`)
+    assert(!isPidAlive(enginePid), `stub engine ${enginePid} still running`)
+    return `bridge ${state.pid} + engine ${enginePid} reaped`
   })
 }
 
