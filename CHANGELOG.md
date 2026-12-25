@@ -32,6 +32,23 @@ application's own version scheme (see `app/VERSION`).
 
 ### Fixed
 
+- **Older engine crashes on a `session_v2` database (`Database is not empty
+  and has no session table`).** After a newer engine migrates the shared
+  database, a bundled engine that only knows the legacy `session` table exits
+  before listening. `packaging/egress-bridge.mjs` now recovers once on that
+  exact error: it moves `opencode.db*` and `opencode-local.db*` into
+  `db-backup-<timestamp>` (the same layout as `scripts/repair-db.ps1`), logs
+  the backup path, and retries the engine with a fresh database. Old data is
+  preserved in the backup folder.
+- **`Schema validation failed: Skill.ID`.** The `/api/skill` Skill.Info
+  rewrite in the bridge was skipped when the engine compressed the response,
+  so a stock payload reached the renderer without `id`. The bridge now forces
+  `accept-encoding: identity` for `/api/skill` before proxying.
+- **`h(...).filter is not a function` in the worktree picker.** The stock
+  HTML fallback for `/api/worktree` returned `{location,data:[]}` while the
+  renderer expects a raw `Worktree.List` array, and the route's selector
+  returned missing/non-array `worktrees`/`items` unchecked. The compat route
+  now answers `[]` and the selector falls back to `[]`.
 - **ECONNREFUSED through a dead egress proxy port.** The reset engine's
   loopback proxy listener was only started when WARP already had a full-tunnel
   IPv6 address, and it was closed and re-bound on every lane rebind; in

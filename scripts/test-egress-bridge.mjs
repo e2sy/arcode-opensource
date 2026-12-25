@@ -97,6 +97,7 @@ await check('shim and bridge sources carry their markers', () => {
 const stub = path.join(root, 'stub-engine.mjs')
 await fsp.writeFile(stub, [
   "import http from 'node:http'",
+  "import zlib from 'node:zlib'",
   "const args = process.argv.slice(2)",
   "if (!args.includes('serve')) process.exit(1)",
   "if (args.includes('--service')) process.exit(1)",
@@ -104,7 +105,7 @@ await fsp.writeFile(stub, [
   "const port = idx === -1 ? 0 : Number(args[idx + 1])",
   "http.createServer((req, res) => {",
   "  if (req.url === '/api/ping') { res.writeHead(200, {'content-type':'text/plain'}); res.end('pong'); return }",
-  "  if (req.url.startsWith('/api/skill')) { res.writeHead(200, {'content-type':'application/json'}); res.end(JSON.stringify({location:{directory:'/tmp'},data:[{name:'demo-skill',description:'stock engine shape',location:'/builtin/demo-skill.md',content:'body'}]})); return }",
+  "  if (req.url.startsWith('/api/skill')) { const body = Buffer.from(JSON.stringify({location:{directory:'/tmp'},data:[{name:'demo-skill',description:'stock engine shape',location:'/builtin/demo-skill.md',content:'body'}]})); if (/\\bgzip\\b/i.test(req.headers['accept-encoding'] ?? '')) { res.writeHead(200, {'content-type':'application/json','content-encoding':'gzip'}); res.end(zlib.gzipSync(body)) } else { res.writeHead(200, {'content-type':'application/json'}); res.end(body) } return }",
   "  if (req.url === '/api/stream') { res.writeHead(200, {'content-type':'text/event-stream'}); res.write('data: ok\\n\\n'); res.end(); return }",
   "  if (req.method === 'POST' && req.url.startsWith('/api/session/') && req.url.endsWith('/prompt')) {",
   "    let raw = ''",
@@ -217,10 +218,27 @@ let bridgeUrl = null
 
 const engineLauncher = process.platform === 'win32'
   ? path.join(root, 'stub-engine.cmd')
-  : stub
+  : path.join(root, 'stub-engine.sh')
 if (process.platform === 'win32') {
   await fsp.writeFile(engineLauncher, `@echo off\r\n"${process.execPath}" "${stub}" %*\r\n`, 'utf8')
+} else {
+  await fsp.writeFile(engineLauncher, `#!/bin/sh\nexec "${process.execPath}" "${stub}" "$@"\n`, 'utf8')
+  await fsp.chmod(engineLauncher, 0o755)
 }
+
+await check('renderer worktree selector always returns an array', () => {
+  const route = fs.readFileSync(path.join(repo, 'src/desktop/out/renderer/assets/route-sOEuZA8s.js'), 'utf8')
+  const start = route.indexOf('h=H(()=>{')
+  const end = route.indexOf(',g=H', start)
+  assert(start >= 0 && end > start, 'worktree selector anchor not found')
+  const select = new Function('H', 'l', 'm', 'd', `let ${route.slice(start, end)}; return h()`)
+  const H = (fn) => fn
+  const project = { id: 'p', worktree: '/p', worktrees: undefined }
+  assert(Array.isArray(select(H, () => project, () => true, { latest: { projectID: 'p', items: { location: {}, data: [] } } })), 'non-array items leaked through')
+  assert(Array.isArray(select(H, () => project, () => false, { latest: undefined })), 'missing worktrees leaked through')
+  assert(JSON.stringify(select(H, () => ({ id: 'p', worktree: '/p', worktrees: [{ directory: '/w', strategy: 'git' }] }), () => true, { latest: { projectID: 'p', items: [] } })) === '[]', 'ready empty items not preferred')
+  return 'undefined/non-array sources coerced to []'
+})
 
 await check('warp-cli status text is parsed in every shape', () => {
   assert(warpStatusConnected('Status update: Connected'), 'modern Connected line not parsed')
@@ -282,6 +300,11 @@ await check('stock HTML fallbacks on fork-only /api routes become JSON', async (
   assert((inbox.headers.get('content-type') ?? '').includes('application/json'), `inbox content-type ${inbox.headers.get('content-type')}`)
   const inboxBody = await inbox.json()
   assert(Array.isArray(inboxBody.data) && inboxBody.data.length === 0, 'inbox data not an empty array')
+
+  const worktrees = await fetch(bridgeUrl + '/api/worktree?projectID=prj_test')
+  assert(worktrees.status === 200, `worktree status ${worktrees.status}`)
+  const worktreesBody = await worktrees.json()
+  assert(Array.isArray(worktreesBody), `worktree compat must be a raw array, got ${JSON.stringify(worktreesBody).slice(0, 80)}`)
 
   const vcs = await fetch(bridgeUrl + '/api/vcs?location[directory]=' + encodeURIComponent(root))
   assert(vcs.status === 200, `vcs status ${vcs.status}`)
@@ -469,6 +492,59 @@ await check('upstream mode meters completion calls with the same gate', async ()
     await new Promise((resolve) => upstreamServer.close(resolve))
   }
   return 'completion POSTs gated, blocked call never reached upstream'
+})
+
+await check('incompatible engine database is backed up and the engine retried once', async () => {
+  const dbRoot = path.join(root, 'db-recovery')
+  const dataHome = path.join(dbRoot, 'data')
+  const dataDir = path.join(dataHome, 'opencode')
+  await fsp.mkdir(dataDir, { recursive: true })
+  await fsp.writeFile(path.join(dataDir, 'opencode.db'), 'OLD-DB')
+  await fsp.writeFile(path.join(dataDir, 'opencode.db-wal'), 'OLD-WAL')
+  await fsp.writeFile(path.join(dataDir, 'opencode.db-shm'), 'OLD-SHM')
+  const recoveryEngine = path.join(root, 'recovery-engine.mjs')
+  await fsp.writeFile(recoveryEngine, [
+    "import fs from 'node:fs'",
+    "import http from 'node:http'",
+    "import path from 'node:path'",
+    "const dataDir = path.join(process.env.XDG_DATA_HOME, 'opencode')",
+    "if (fs.existsSync(path.join(dataDir, 'opencode.db'))) { fs.writeSync(2, 'Unexpected error\\n\\nDatabase is not empty and has no session table\\n'); setTimeout(() => process.exit(1), 50) } else {",
+    "  fs.mkdirSync(dataDir, { recursive: true })",
+    "  fs.writeFileSync(path.join(dataDir, 'opencode.db'), 'FRESH-DB')",
+    "  const args = process.argv.slice(2)",
+    "  const port = Number(args[args.indexOf('--port') + 1] ?? 0)",
+    "  const server = http.createServer((req, res) => { res.writeHead(200, {'content-type':'application/json'}); res.end('[]') })",
+    "  server.listen(port, '127.0.0.1', () => console.log('listening on http://127.0.0.1:' + server.address().port))",
+    "}",
+  ].join('\n'), 'utf8')
+  const recoveryLauncher = process.platform === 'win32' ? path.join(root, 'recovery-engine.cmd') : path.join(root, 'recovery-engine.sh')
+  if (process.platform === 'win32') {
+    await fsp.writeFile(recoveryLauncher, `@echo off\r\n"${process.execPath}" "${recoveryEngine}" %*\r\n`, 'utf8')
+  } else {
+    await fsp.writeFile(recoveryLauncher, `#!/bin/sh\nexec "${process.execPath}" "${recoveryEngine}" "$@"\n`, 'utf8')
+    await fsp.chmod(recoveryLauncher, 0o755)
+  }
+  const child = spawn(process.execPath, [BRIDGE, '--engine', recoveryLauncher, '--state', path.join(dbRoot, 'service.json')], {
+    windowsHide: true,
+    stdio: ['ignore', 'pipe', 'pipe'],
+    env: { ...process.env, XDG_DATA_HOME: dataHome, ARCODE_WARP_CLI: path.join(dbRoot, 'missing-warp-cli'), ARCODE_TRACE_URL: 'http://127.0.0.1:1/cdn-cgi/trace' },
+  })
+  let stderr = ''
+  child.stderr.on('data', (chunk) => { stderr += chunk })
+  try {
+    await waitForLine(child, /listening on (http:\/\/[^\s]+)/)
+    assert(fs.readFileSync(path.join(dataDir, 'opencode.db'), 'utf8') === 'FRESH-DB', 'fresh database not created')
+    const backups = fs.readdirSync(dataDir).filter((name) => name.startsWith('db-backup-'))
+    assert(backups.length === 1, `expected one backup folder, got ${backups.length}`)
+    const backupDir = path.join(dataDir, backups[0])
+    assert(fs.readFileSync(path.join(backupDir, 'opencode.db'), 'utf8') === 'OLD-DB', 'old db not preserved')
+    assert(fs.readFileSync(path.join(backupDir, 'opencode.db-wal'), 'utf8') === 'OLD-WAL', 'old wal not preserved')
+    assert(fs.readFileSync(path.join(backupDir, 'opencode.db-shm'), 'utf8') === 'OLD-SHM', 'old shm not preserved')
+    assert(/schema mismatch/.test(stderr), 'recovery not logged')
+    return 'old db + wal/shm backed up, fresh db created, engine retried'
+  } finally {
+    killTree(child.pid)
+  }
 })
 
 await check('stopping the bridge reaps the engine', async () => {

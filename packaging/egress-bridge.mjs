@@ -1726,7 +1726,9 @@ async function compatApiResponse(method, url, upstreamUrl, authHeader) {
     if (pathname === '/api/experimental/machine') {
       return { status: 403, body: { _tag: 'ForbiddenError', message: 'Machines are disabled; enable experimental.machines' } }
     }
-    if (pathname === '/api/worktree') return { status: 200, body: located([]) }
+    // The renderer decodes /api/worktree as a raw Worktree.List array; wrapping
+    // it in {location,data} leaves t.items non-array and crashes .filter.
+    if (pathname === '/api/worktree') return { status: 200, body: [] }
     if (pathname === '/api/experimental/voice/models') return { status: 200, body: located([]) }
 
     const agentMatch = /^\/api\/agent\/([^/]+)$/.exec(pathname)
@@ -1828,6 +1830,8 @@ function proxyToEngine(req, res, upstreamUrl, body, authHeader) {
   const headers = { ...req.headers }
   delete headers.host
   delete headers.connection
+  // Compression would bypass the Skill.Info rewrite below; ask for plain JSON.
+  if (target.pathname === '/api/skill') headers['accept-encoding'] = 'identity'
   if (authHeader) headers.authorization = authHeader
   const forwarded = http.request(
     {
@@ -1985,7 +1989,40 @@ function startEngine(opts, egressProxyUrl = null) {
   child.stdout?.on('data', capture)
   child.stderr?.on('data', capture)
   child.once('error', (err) => { tail += `\nspawn error: ${err.message}` })
-  return { child, tail: () => tail }
+  return { child, tail: () => tail, env }
+}
+
+const ENGINE_DB_FILES = [
+  'opencode.db', 'opencode.db-wal', 'opencode.db-shm',
+  'opencode-local.db', 'opencode-local.db-wal', 'opencode-local.db-shm',
+]
+
+// Mirrors scripts/repair-db.ps1: a newer engine migrates the shared database
+// to session_v2, then an older bundled engine exits with "Database is not
+// empty and has no session table". Move the files to db-backup-<stamp> so the
+// engine can create a fresh database without losing the old one.
+export function backupIncompatibleEngineDatabase(env = process.env) {
+  const home = env.HOME || env.USERPROFILE || os.homedir()
+  const dataDir = path.join(env.XDG_DATA_HOME || path.join(home, '.local', 'share'), 'opencode')
+  if (!fs.existsSync(dataDir)) return null
+  const now = new Date()
+  const pad = (n) => String(n).padStart(2, '0')
+  const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`
+  let backupDir = path.join(dataDir, `db-backup-${stamp}`)
+  for (let n = 2; fs.existsSync(backupDir); n += 1) backupDir = path.join(dataDir, `db-backup-${stamp}-${n}`)
+  const moved = []
+  for (const name of ENGINE_DB_FILES) {
+    const src = path.join(dataDir, name)
+    if (!fs.existsSync(src)) continue
+    if (moved.length === 0) fs.mkdirSync(backupDir, { recursive: true })
+    fs.renameSync(src, path.join(backupDir, name))
+    moved.push(name)
+  }
+  if (moved.length === 0) {
+    try { fs.rmdirSync(backupDir) } catch {}
+    return null
+  }
+  return { backupDir, moved }
 }
 
 async function waitEngineUrl(proc, timeoutMs = 120000) {
@@ -2127,8 +2164,19 @@ export async function main(argv = process.argv.slice(2)) {
   let upstreamAuth = null
   if (!isUpstreamMode) {
     const initialProxy = activeEgressProxyUrl(config, caps)
-    proc = startEngine({ ...opts, engine: runtime.activeProfile.engine ?? opts.engine, engineArgs: runtime.activeProfile.engineArgs }, initialProxy)
-    const engineInfo = await waitEngineUrl(proc)
+    const start = () => startEngine({ ...opts, engine: runtime.activeProfile.engine ?? opts.engine, engineArgs: runtime.activeProfile.engineArgs }, initialProxy)
+    proc = start()
+    let engineInfo
+    try {
+      engineInfo = await waitEngineUrl(proc)
+    } catch (err) {
+      if (!/Database is not empty and has no session table/.test(String(err?.message ?? ''))) throw err
+      const backup = backupIncompatibleEngineDatabase(proc.env)
+      if (!backup) throw err
+      console.error(`[egress-bridge] Engine database schema mismatch; moved ${backup.moved.length} file(s) to ${backup.backupDir}; retrying with a fresh database`)
+      proc = start()
+      engineInfo = await waitEngineUrl(proc)
+    }
     upstreamUrl = engineInfo.url
     upstreamAuth = engineBasicAuth(engineInfo.password)
   } else if (!upstreamUrl) {
