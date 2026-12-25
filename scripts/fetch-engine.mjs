@@ -35,7 +35,20 @@ import { fileURLToPath } from 'node:url'
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const ENGINE_NAME = 'opencode-cli'
 const REGISTRY = process.env.ARCODE_NPM_REGISTRY || 'https://registry.npmjs.org'
-const GH_API = 'https://api.github.com/repos/sst/opencode/releases/latest'
+const GITHUB_API = (process.env.ARCODE_GITHUB_API || 'https://api.github.com').replace(/\/+$/, '')
+const GITHUB_REPO = process.env.ARCODE_GITHUB_REPO || 'sst/opencode'
+const GITHUB_LATEST = `${GITHUB_API}/repos/${GITHUB_REPO}/releases/latest`
+
+// Linux releases are verified with the official OpenCode v2.6.7 server API.
+// Keep the default pinned here; scripts/build-linux.sh and package.json use it.
+export const DEFAULT_LINUX_ENGINE_VERSION = '2.6.7'
+
+export function githubReleaseEndpoint(version) {
+  const tag = String(version ?? '').trim().replace(/^v/i, '')
+  return tag
+    ? `${GITHUB_API}/repos/${GITHUB_REPO}/releases/tags/v${encodeURIComponent(tag)}`
+    : GITHUB_LATEST
+}
 
 function usage(code = 2) {
   const text = fs.readFileSync(fileURLToPath(import.meta.url), 'utf8')
@@ -276,8 +289,9 @@ async function resolveNpm() {
 }
 
 async function resolveGithub() {
-  log('  github: sst/opencode latest release')
-  const res = await fetch(GH_API, {
+  const version = String(opts.version ?? '').trim().replace(/^v/i, '')
+  log(`  github: sst/opencode ${version ? `v${version}` : 'latest release'}`)
+  const res = await fetch(githubReleaseEndpoint(version), {
     headers: {
       'user-agent': 'arcode-opensource/fetch-engine',
       accept: 'application/vnd.github+json',
@@ -324,9 +338,10 @@ async function install(resolved) {
   return { target, version: resolved.version, origin: resolved.origin, sha256: hash }
 }
 
-const opts = parseArgs(process.argv.slice(2))
+let opts = null
 
 async function main() {
+  opts = parseArgs(process.argv.slice(2))
   const existing = path.join(opts.target, ENGINE_NAME)
   if (fs.existsSync(existing) && !opts.force && !opts.from) {
     const version = await readInstalledVersion()
@@ -417,4 +432,6 @@ function report(payload) {
   if (opts.json) console.log(JSON.stringify(payload, null, 2))
 }
 
-process.exit(await main())
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  process.exit(await main())
+}

@@ -81,7 +81,7 @@ session workspace, `Connected` model handshake and a streamed reply.*
 | 🔀 | **Diff & Git** | Integrated diff viewer and Git status inside the workspace. |
 | 🛡️ | **Egress Shield** | Bridge-backed egress actions (Tor, WireProxy, warp, harvest) on `/_arcodeapp/*` routes, with prefix fallback when an engine speaks the legacy route. |
 | 🛡️ | **Usage limits** | Local prompt ledger with daily request/token caps and per-session caps, enforced by the bridge (`/_arcodeapp/usage*`) - see [`docs/USAGE-LIMITS.md`](docs/USAGE-LIMITS.md). |
-| ⚡ | **Offline helpers** | Windows ships Tor, WireProxy and curl-impersonate in `deps/`, plus `freebuff` helpers in `freebuff/`. Linux bundles WireProxy and curl-impersonate via `scripts/fetch-deps.mjs` and uses the distro Tor. |
+| ⚡ | **Offline helpers** | Windows ships Tor, WireProxy and curl-impersonate in `deps/`, plus `freebuff` helpers in `freebuff/`. Linux bundles WireProxy and curl-impersonate via `scripts/fetch-deps.mjs` and uses the distro Tor (`.deb` recommends `tor`; AppImage/tarball prompt to install it when missing). |
 | 🧩 | **Readable source** | The main bundle is the source of truth — no obfuscation, no loader, no hidden layer. |
 
 ---
@@ -109,56 +109,58 @@ Same shell, same bridge routes, different engine packaging.
 | Area | Windows x64 | Linux x64 / arm64 |
 | --- | --- | --- |
 | Desktop shell | Electron + `desktop-pkg` | same |
-| Engine | Arcode fork CLI (`opencode-cli.exe`) | stock npm OpenCode + service shim; fork-only routes answered by the bridge |
+| Engine | Arcode fork CLI (`opencode-cli.exe`) | official OpenCode CLI `v2.6.7` (GitHub release) + service shim/bridge |
 | Egress Shield | `/_arcodeapp/egress*` on the bridge | same routes, same bridge |
-| IP methods | WARP, Tor, WireGuard, proxy pool, Worker, SSH | same; WARP needs the Cloudflare client, Tor comes from PATH or `deps/` |
+| IP methods | WARP, Tor, WireGuard, proxy pool, Worker, SSH | same; WARP needs the Cloudflare client, Tor comes from the distro (`.deb` Recommends or install prompt), PATH or `deps/` |
 | Bundled helpers | Tor, WireProxy, curl-impersonate | WireProxy and curl-impersonate via `scripts/fetch-deps.mjs`; Tor from the distro |
 | Freebuff engine | `freebuff/` auxiliary engine | not shipped (no Linux build) |
 
 ### The engine finds itself
 
 No more `spawn .../opencode-cli ENOENT`. **[`scripts/fetch-engine.mjs`](scripts/fetch-engine.mjs)**
-resolves the Linux engine from the first source that answers:
+resolves the Linux engine. The build, installer and `npm run engine:linux`
+pin the official GitHub release `sst/opencode` **`v2.6.7`**
+(`--source github --version 2.6.7`); manual invocations can still select an
+explicit `--from <file>` or `--engine-from`, a vendor binary, npm, or the
+latest GitHub release when no version is passed. Explicit source order:
 
 1. `--from <file>` — explicit binary
 2. `vendor/opencode-cli-linux-<arch>` — hand-placed binary
 3. npm `opencode-linux-<arch>` — official build, integrity checked
-4. [`sst/opencode`](https://github.com/sst/opencode) release asset — fallback
+4. [`sst/opencode`](https://github.com/sst/opencode) release asset — default in `build-linux.sh`, pinned to `v2.6.7`
 
 It writes `opencode-cli`, `.version` and `.hash` next to each other, and
 `build-linux.sh` fails instead of producing a tree that dies on first session.
 
-### Stock-engine service shim (issue #5)
+### Stock-engine service shim and egress bridge
 
-The desktop shell starts its backend with `opencode serve --service` and waits
-for a `service.json` registration. Only the fork CLI implements that contract.
-The published npm engine (`opencode-linux-x64` 1.19.6) has plain `serve` — given
-`--service`, it prints help text and exits 1.
-
-**[`packaging/stock-engine-service.js`](packaging/stock-engine-service.js)** is
-the compat module. The patcher checks the staged engine for `--service` and
-swaps it into the service chunk when the flag is absent:
+The desktop shell expects `opencode serve --service` and a `service.json`
+registration. The official `v2.6.7` engine implements that contract, but still
+does not answer Arcode's fork-only `/_arcodeapp/*` routes or normalize its
+Skill.Info shape. **[`packaging/stock-engine-service.js`](packaging/stock-engine-service.js)**
+is therefore always installed by the patcher together with
+**[`packaging/egress-bridge.mjs`](packaging/egress-bridge.mjs)**:
 
 | Engine in `resources/` | Result |
 | --- | --- |
-| accepts `--service` (fork CLI) | fork client kept — Windows tree untouched |
-| no `--service` (npm build) | shim installed: `serve --hostname 127.0.0.1 --port 0`, URL read from stdout, recorded in `service.json` |
+| present (official `v2.6.7` or fork CLI) | stock shim + bridge installed: plain `serve --hostname 127.0.0.1 --port 0`, URL/password read from stdout, recorded in `service.json`; `/_arcodeapp/*` handled by the bridge |
 | absent | patch state `no-engine`; build fails with the fetch command |
 
 The shim keeps the module surface the shell imports (`Service`, `discover`,
-`ensure`, `stop`, `headers`, `fallback`) and reuses a service by pid +
-reachability instead of the fork-only `/api/info` probe.
+`ensure`, `stop`, `headers`, `fallback`), drops `--service`/`--stdio`, and
+reuses a service by pid + reachability. Installing the bridge on every tree
+keeps the fork-only routes working on both engine builds.
 
 ```bash
-node scripts/apply-opensource-patch.mjs build/linux/arcode            # detect + install
+node scripts/apply-opensource-patch.mjs build/linux/arcode            # install shim + bridge
 node scripts/apply-opensource-patch.mjs build/linux/arcode --check    # report only
-node scripts/test-service-shim.mjs                                    # detection + spawn/stop
+node scripts/test-service-shim.mjs                                    # detection + spawn/stop + egress
 ```
 
 [`scripts/test-service-shim.mjs`](scripts/test-service-shim.mjs) covers
 detection, idempotence, discovery (dead pid, unreachable URL, live service) and
-spawn/stop against a stub engine; `verify-linux.sh` fails the build on any
-engine/chunk mismatch.
+spawn/stop against a stub engine; `verify-linux.sh` requires the pinned engine
+version, service shim and bridge marker.
 
 ### The build checks everything
 
@@ -215,6 +217,10 @@ bash scripts/package-release-linux.sh              # .tar.gz
 bash scripts/package-release-linux.sh --deb        # .deb (needs dpkg-deb)
 bash scripts/package-release-linux.sh --appimage   # .AppImage (needs appimagetool)
 ```
+
+The `.deb` declares `Recommends: tor`, so `apt install ./arcode-*.deb` installs
+Tor from the distro repos. AppImage, tarball and `dpkg -i` launches show an
+"Install Tor?" prompt with the per-distro install command when Tor is missing.
 
 ---
 
@@ -298,6 +304,8 @@ bash scripts/verify-linux.sh                                  # source tree
 bash scripts/verify-linux.sh --app build/linux/arcode         # staged tree
 node scripts/check-repo.mjs
 node scripts/test-service-shim.mjs
+node scripts/test-fetch-engine.mjs
+node scripts/test-tor-prompt.mjs
 node scripts/apply-opensource-patch.mjs src/desktop --check
 ```
 
@@ -306,11 +314,14 @@ Expected tail:
 ```text
 == Engine service contract
   [ok]   service shim source present
-  [ok]   stock engine; service chunk carries the shim
+  [ok]   service chunk carries the stock-engine shim (used for every Linux engine)
+  [ok]   egress bridge staged in desktop-pkg/resources
 LINUX VERIFY: PASS
 
 REPO CHECK: PASS
 SERVICE SHIM: PASS
+PASS: 3/3 fetch-engine checks
+TOR PROMPT: PASS
 ```
 
 ### How the tree is laid out
@@ -341,7 +352,7 @@ arcode/
 | Layer | Technology |
 | --- | --- |
 | Shell | Electron 44.9.1 (Chromium), contextBridge preload |
-| Engine | OpenCode CLI (MIT) — fork build on Windows, stock npm `opencode-linux-<arch>` 1.19.6 on Linux via service shim |
+| Engine | OpenCode CLI (MIT) — fork build on Windows, official `v2.6.7` on Linux via service shim + egress bridge |
 | Terminal | `ghostty-web` + `@lydell/node-pty` 1.2.0-beta.12 |
 | Previews | Bundled WebAssembly for `.docx`, `.xlsx`, `.pptx` |
 | Runtime deps | `@zip.js/zip.js`, `ffi-rs`, `electron-context-menu`, `electron-log`, `electron-updater`, `lighthouse` |
@@ -389,13 +400,15 @@ Nothing here is shipped yet — this is the roadmap, not a changelog entry.
 | [`src/desktop/`](src/desktop/package.json) | Readable app source + bundled assets |
 | [`scripts/apply-opensource-patch.mjs`](scripts/apply-opensource-patch.mjs) | Gate removal + stock-engine shim installer |
 | [`scripts/check-repo.mjs`](scripts/check-repo.mjs) | Repository health checks |
-| [`scripts/fetch-engine.mjs`](scripts/fetch-engine.mjs) | Linux engine resolver (vendor → npm → GitHub) |
+| [`scripts/fetch-engine.mjs`](scripts/fetch-engine.mjs) | Linux engine resolver (vendor → npm → GitHub, pinned `v2.6.7` default) |
 | [`scripts/test-service-shim.mjs`](scripts/test-service-shim.mjs) | Service-shim contract tests |
+| [`scripts/test-tor-prompt.mjs`](scripts/test-tor-prompt.mjs) | Tor prompt/distro-command tests + launcher gating |
 | [`scripts/verify.ps1`](scripts/verify.ps1) · [`scripts/verify-linux.sh`](scripts/verify-linux.sh) | Runtime verification |
 | [`scripts/build.ps1`](scripts/build.ps1) · [`scripts/build-linux.sh`](scripts/build-linux.sh) | Full builds |
 | [`scripts/package-release.ps1`](scripts/package-release.ps1) · [`scripts/package-release-linux.sh`](scripts/package-release-linux.sh) | Release artifacts |
 | [`packaging/stock-engine-service.js`](packaging/stock-engine-service.js) | Stock-engine service shim |
 | [`launcher/linux/arcode`](launcher/linux/arcode) | POSIX launcher |
+| [`launcher/linux/tor-prompt/`](launcher/linux/tor-prompt/main.cjs) | Missing-Tor install prompt and distro command mapping |
 | [`installer/`](installer/linux/install.sh) | Inno Setup definition + Linux installer, `.desktop`, AppStream |
 | [`.github/workflows/`](.github/workflows/linux.yml) | `ci.yml` + `linux.yml` |
 | [`docs/`](docs/BUILDING-LINUX.md) | Documentation and assets |
@@ -428,20 +441,23 @@ entry, and CI builds the tarball. See [`docs/BUILDING-LINUX.md`](docs/BUILDING-L
 Not shipped. The renderer is browser tech, so a future port is mostly packaging
 — but no macOS build exists today.
 
-**Linux prints `Server process exited with code 1` with CLI help text.**
-The tree carries the npm engine, which has plain `serve` and no `--service`
-flag, while the shell's service client expects the fork contract. Re-run the
-patcher on the tree:
+**Linux prints `Server process exited with code 1` with CLI help text, or chat
+fails with `UnsupportedApiError ... native` / follow-up prompts stuck on
+`Working`.**
+The tree likely carries the old stock npm `1.19.6` engine or predates the
+pinned `v2.6.7` fetch. Re-fetch the official release and re-run the patcher:
 
 ```bash
+node scripts/fetch-engine.mjs --target ~/.local/lib/arcode/desktop-pkg/resources --force --source github --version 2.6.7
 node scripts/apply-opensource-patch.mjs ~/.local/lib/arcode
 bash scripts/verify-linux.sh --app ~/.local/lib/arcode
 ```
 
-A fork engine keeps the original client; a stock engine gets the shim.
+The patcher installs the service shim + egress bridge on both official and
+fork engines.
 
 **Linux fails with `spawn .../opencode-cli ENOENT`.**
-Run `node scripts/fetch-engine.mjs --target <tree>/desktop-pkg/resources`, or
+Run `node scripts/fetch-engine.mjs --target <tree>/desktop-pkg/resources --source github --version 2.6.7`, or
 rebuild with `scripts/build-linux.sh`.
 
 **SmartScreen warned me. Is it safe?**

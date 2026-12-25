@@ -159,11 +159,23 @@ if (process.platform === 'win32') {
   await checkAsync('ensure/stop against a stub engine', async () => {
     const dir = path.join(root, 'stub')
     fs.mkdirSync(dir, { recursive: true })
+    const iso = {
+      HOME: path.join(root, 'home'),
+      XDG_CONFIG_HOME: path.join(root, 'config'),
+      XDG_DATA_HOME: path.join(root, 'data'),
+      XDG_CACHE_HOME: path.join(root, 'cache'),
+      XDG_STATE_HOME: path.join(root, 'state-default'),
+      TMPDIR: path.join(root, 'tmp'),
+    }
+    for (const d of Object.values(iso)) fs.mkdirSync(d, { recursive: true })
     const stub = path.join(dir, 'opencode-cli')
+    const enginePidFile = path.join(root, 'stub', 'engine.pid')
     const script = [
       '#!/usr/bin/env node',
+      "const fs = require('node:fs')",
       "const http = require('node:http')",
       'const args = process.argv.slice(2)',
+      "if (process.env.ARCODE_STUB_PID_FILE) fs.writeFileSync(process.env.ARCODE_STUB_PID_FILE, String(process.pid))",
       "if (!args.includes('serve')) { console.error('expected serve, got ' + args.join(' ')); process.exit(1) }",
       "if (args.includes('--service')) { console.error('stock engine rejects --service'); process.exit(1) }",
       "const idx = args.indexOf('--hostname')",
@@ -185,6 +197,7 @@ if (process.platform === 'win32') {
       version: '9.9.9',
       command: [stub, 'serve', '--service'],
       bridge: BRIDGE,
+      env: { ...iso, ARCODE_STUB_PID_FILE: enginePidFile },
     })
     assert(/^http:\/\/127\.0\.0\.1:\d+$/.test(endpoint.url), `url=${endpoint.url}`)
     assert(endpoint.auth?.type === 'basic', 'auth is not basic')
@@ -217,7 +230,59 @@ if (process.platform === 'win32') {
       alive = false
     }
     assert(!alive, `stub engine ${state.pid} still running`)
-    return `pid ${state.pid} reaped`
+    const enginePid = Number(fs.readFileSync(enginePidFile, 'utf8'))
+    assert(Number.isInteger(enginePid) && enginePid > 0, 'engine child pid was not recorded')
+    let engineAlive = true
+    for (let i = 0; i < 40; i += 1) {
+      try { process.kill(enginePid, 0) } catch { engineAlive = false; break }
+      await new Promise((r) => setTimeout(r, 50))
+    }
+    assert(!engineAlive, `engine child ${enginePid} survived bridge SIGTERM`)
+
+    if (process.platform === 'linux') {
+      const stateHome = path.join(root, 'xdg-state')
+      const resetFile = path.join(stateHome, 'opencode', 'service.json')
+      const resetEnginePidFile = path.join(root, 'stub', 'engine-reset.pid')
+      const resetEndpoint = await shim.ensure({
+        file: resetFile,
+        version: '9.9.9',
+        command: [stub, 'serve', '--service'],
+        bridge: BRIDGE,
+        env: { ...iso, XDG_STATE_HOME: stateHome, ARCODE_STUB_PID_FILE: resetEnginePidFile },
+      })
+      const resetState = JSON.parse(fs.readFileSync(resetFile, 'utf8'))
+      const resetEnginePid = Number(fs.readFileSync(resetEnginePidFile, 'utf8'))
+      const source = fs.readFileSync(path.join(repo, 'src', 'desktop', 'out', 'main', 'arcode-reset-engine.js'), 'utf8')
+      const fnSource = (name) => {
+        const match = source.match(new RegExp(`function ${name}\\([^)]*\\) \\{[\\s\\S]*?\\n\\}`))
+        assert(match, `${name} source not found`)
+        return match[0]
+      }
+      const code = ['_arcStateHome', '_arcServiceStateFile', '_arcAlive', '_arcProcCmdline', '_arcStopRecordedService', '_arcRemoveServiceState'].map(fnSource).join('\n')
+      const reset = new Function('process', 'T', 'se', 'y', 'ae', 'S', `${code}; return { stop: _arcStopRecordedService, remove: _arcRemoveServiceState }`)(
+        { platform: 'linux', env: { XDG_STATE_HOME: stateHome }, kill: (pid, sig) => process.kill(pid, sig) },
+        path, () => path.join(root, 'home'), (p) => fs.readFileSync(p, 'utf8'), (p) => fs.existsSync(p), (p, opts) => fs.rmSync(p, opts),
+      )
+      try {
+        assert(resetEndpoint.url === resetState.url, 'reset service url mismatch')
+        const result = reset.stop()
+        assert(result.stopped && result.pid === resetState.pid && result.reason === 'sigterm', `reset helper failed: ${JSON.stringify(result)}`)
+        let gone = false
+        for (let i = 0; i < 60; i += 1) {
+          const bridgeAlive = (() => { try { process.kill(resetState.pid, 0); return true } catch { return false } })()
+          const childAlive = (() => { try { process.kill(resetEnginePid, 0); return true } catch { return false } })()
+          if (!bridgeAlive && !childAlive) { gone = true; break }
+          await new Promise((r) => setTimeout(r, 50))
+        }
+        assert(gone, `reset stop left bridge ${resetState.pid} or engine ${resetEnginePid} running`)
+        assert(reset.remove() === true && !fs.existsSync(resetFile), 'reset cleanup did not remove XDG service state')
+      } finally {
+        try { process.kill(resetState.pid, 'SIGKILL') } catch {}
+        try { process.kill(resetEnginePid, 'SIGKILL') } catch {}
+      }
+      return `bridge pid ${state.pid} + engine pid ${enginePid} reaped; reset helper reaped ${resetState.pid}/${resetEnginePid} and removed state`
+    }
+    return `bridge pid ${state.pid} and engine pid ${enginePid} reaped`
   })
 }
 

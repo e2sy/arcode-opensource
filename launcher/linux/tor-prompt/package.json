@@ -1,0 +1,7 @@
+{
+  "name": "arcode-tor-prompt",
+  "productName": "Arcode Tor Prompt",
+  "version": "1.0.0",
+  "private": true,
+  "main": "main.cjs"
+}

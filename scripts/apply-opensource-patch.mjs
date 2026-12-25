@@ -98,11 +98,11 @@ function isPatched(source) {
 }
 
 // --- engine service shim -----------------------------------------------------
-// The shell spawns `<engine> serve --service` and waits for a `service.json`
-// registration. Only the fork CLI implements that; the published CLI exits 1
-// with its help text. When the engine next to the tree has no `--service`, swap
-// the service chunk for packaging/stock-engine-service.js, which starts a plain
-// `serve` and records the same state file.
+// The shell spawns `<engine> serve --service` (or `serve`) and reads the same
+// `service.json` state file. Every Linux engine is placed behind
+// packaging/stock-engine-service.js so the local egress bridge always fronts
+// it; older stock CLIs lacked `--service`, while newer official CLIs accept it
+// but do not serve the /_arcodeapp/* routes.
 
 function packageRoot(mainPath) {
   // <pkg>/out/main/index.js

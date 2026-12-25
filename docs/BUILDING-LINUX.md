@@ -88,6 +88,7 @@ and `--disable-dev-shm-usage` when `/dev/shm` is small. Overrides:
 | `ARCODE_DISABLE_GPU=1` | pass `--disable-gpu` |
 | `ARCODE_OZONE_PLATFORM=wayland\|x11\|auto` | pin the display backend |
 | `ARCODE_ELECTRON=/path/to/electron` | use another Electron binary |
+| `ARCODE_NO_TOR_PROMPT=1` | skip the missing-Tor install prompt (same as "Don't ask again") |
 
 ### 3. Install without root
 
@@ -143,15 +144,21 @@ The Electron shell spawns `<app>/resources/opencode-cli` and crashes the session
 with `ENOENT` when it is absent, so the build resolves it as a required step:
 
 ```bash
-node scripts/fetch-engine.mjs --target build/linux/arcode/desktop-pkg/resources
+node scripts/fetch-engine.mjs --target build/linux/arcode/desktop-pkg/resources --source github --version 2.6.7
 ```
 
-Resolution order:
+`scripts/build-linux.sh`, `installer/linux/install.sh` and `npm run
+engine:linux` pin the official `sst/opencode` GitHub release **`v2.6.7`**
+(`--source github --version 2.6.7`). Explicit `--engine-from` or
+`--engine-source`/`--engine-version` values override that default.
 
-1. `--engine-from <file>` (or `--from` to the script directly)
+Resolution order when invoked manually:
+
+1. `--from <file>` (or `--engine-from` via the build wrapper)
 2. `vendor/opencode-cli-linux-<arch>`, then `vendor/opencode-cli`
 3. the npm package `opencode-linux-<arch>` (official build, integrity checked)
 4. the `sst/opencode` GitHub release asset `opencode-linux-<arch>.tar.gz`
+   (pinned `v2.6.7` from the build; latest when no version is passed)
 
 Writes `opencode-cli`, `opencode-cli.version` (read by the shell to discover
 the engine) and `opencode-cli.hash` (checked by `verify-linux.sh`).
@@ -159,8 +166,7 @@ the engine) and `opencode-cli.hash` (checked by `verify-linux.sh`).
 ```bash
 bash scripts/build-linux.sh --skip-engine            # opt out, app will not run sessions
 bash scripts/build-linux.sh --engine-from /usr/local/bin/opencode
-bash scripts/build-linux.sh --engine-version 1.19.6
-bash scripts/build-linux.sh --engine-source npm      # skip the vendor probe
+bash scripts/build-linux.sh --engine-source github --engine-version 2.6.7
 ```
 
 Offline machines: drop a Linux build at `vendor/opencode-cli-linux-x64` (or
@@ -171,20 +177,19 @@ also seeds the binary from an `opencode` already on `PATH`, and
 ### Engine CLI contract
 
 The shell starts its backend with `opencode serve --service` and waits for a
-`service.json` registration. That contract belongs to the fork CLI. The
-published npm build (`opencode-linux-<arch>`, currently 1.19.6) has plain
-`serve` only: handed `--service` it prints its help text and exits 1, and the
-window reports `Server process exited with code 1` / `Desktop IPC handler
-failed`.
+`service.json` registration. The official OpenCode `v2.6.7` release implements
+that contract, but still lacks Arcode's fork-only `/_arcodeapp/*` routes and
+Skill.Info shape. The old npm `opencode-linux-<arch>` build was `1.19.6`; its
+incomplete REST/chat/proxy API caused the Linux chat failures fixed by this
+pin (`native` API unsupported, follow-up prompts stuck, HTML fallbacks).
 
-`scripts/apply-opensource-patch.mjs` detects which CLI sits in
-`desktop-pkg/resources/` and swaps the service chunk for
-`packaging/stock-engine-service.js` when the flag is absent:
+`scripts/apply-opensource-patch.mjs` therefore always swaps the service chunk
+for `packaging/stock-engine-service.js` and installs
+`packaging/egress-bridge.mjs` in front of the engine:
 
 | Engine in `resources/` | Result |
 | --- | --- |
-| accepts `--service` | fork client kept untouched |
-| no `--service` (npm build) | shim installed: plain `serve --hostname 127.0.0.1 --port 0`, URL read from stdout, recorded in `service.json` |
+| present (official `v2.6.7` or fork CLI) | shim + bridge installed: plain `serve --hostname 127.0.0.1 --port 0`, URL/password read from stdout, recorded in `service.json`; fork-only routes answered by the bridge |
 | absent | shim state reported as `no-engine`; run `scripts/fetch-engine.mjs` |
 
 The shim keeps the module surface the shell imports (`Service`, `discover`,
@@ -193,14 +198,20 @@ service takeover between versions, persistent PTY handoff, and the
 `/api/info` health probe. Reuse is by pid + reachability instead.
 
 ```bash
-node scripts/apply-opensource-patch.mjs build/linux/arcode            # detect + install
+node scripts/apply-opensource-patch.mjs build/linux/arcode            # install shim + bridge
 node scripts/apply-opensource-patch.mjs build/linux/arcode --check    # report only
 node scripts/test-service-shim.mjs                                    # detection + spawn/stop
+node scripts/test-tor-prompt.mjs                                      # distro commands + launcher gate
 ```
 
-`verify-linux.sh` asserts the pairing: a stock engine must carry the shim, and
-a fork engine must keep the fork client. A mismatch fails the build instead of
-shipping a window that cannot start a session.
+`verify-linux.sh` requires `opencode-cli.version` to be `2.6.7` and asserts
+that the stock shim marker and egress bridge are installed beside it. A
+mismatch fails the build instead of shipping a window that cannot start a
+session. `test-tor-prompt.mjs` checks OS detection and package-manager
+commands for Debian/Ubuntu, Fedora, Arch, openSUSE, Alpine, Void, Solus,
+Gentoo and NixOS, the `.deb` `Recommends: tor` field, and real launcher gating
+(prompts once when Tor is missing; skips on marker, `ARCODE_NO_TOR_PROMPT=1`,
+`tor` on `PATH`, or bundled `deps/tor/tor`).
 
 ## Helper binaries
 
@@ -216,11 +227,16 @@ build/linux/arcode/deps/impersonate/curl-impersonate
 | --- | --- | --- |
 | WireProxy | `pufferffish/wireproxy` release | WireGuard IP method |
 | curl-impersonate | `lexiforest/curl-impersonate` release | TLS-fingerprint-preserving egress probes |
-| Tor | distro package (`tor` on `PATH`) | Tor IP method |
+| Tor | distro package (`tor` on `PATH`); `.deb` recommends `tor` | Tor IP method |
 
 Tor has no static Linux build from the Tor Project, so the build does not
-download it. Install it with the package manager (`sudo apt install tor`) or
-copy a binary in:
+download it. `.deb` packages declare `Recommends: tor` (apt installs Tor up
+front); when Tor is still missing (AppImage, tarball, `dpkg -i`), the launcher
+runs `tor-prompt` and shows the distro-specific install command (`apt`, `dnf`,
+`pacman`, `zypper`, `apk`, `xbps`, `eopkg`; guidance for Gentoo/NixOS), with
+`pkexec` auto-install, copy-command and "Don't ask again" options. The skip
+marker is `~/.config/arcode/no-tor-prompt`; `ARCODE_NO_TOR_PROMPT=1` skips it
+for one launch. Or copy a binary in:
 
 ```bash
 node scripts/fetch-deps.mjs --target build/linux/arcode
@@ -256,6 +272,7 @@ If `node-pty` fails to build, install `make`, `g++`, and `python3` and re-run.
 | Window has no title bar (Wayland) | `ARCODE_OZONE_PLATFORM=x11 ./arcode` |
 | `libfuse.so.2` missing (AppImage) | install `libfuse2t64` (Ubuntu 24.04) or `fuse2`, or use the tar.gz |
 | `node-pty` build error | install `build-essential` / `gcc-c++`, clear `node_modules`, rebuild |
-| `Server process exited with code 1` + CLI help text | engine is the npm build without `--service`; re-run `node scripts/apply-opensource-patch.mjs build/linux/arcode`, then `bash scripts/verify-linux.sh --app build/linux/arcode` |
+| `Server process exited with code 1` + CLI help text | engine is too old or incompatible (for example npm `1.19.6`); pin official `v2.6.7`, re-run `node scripts/apply-opensource-patch.mjs build/linux/arcode`, then `bash scripts/verify-linux.sh --app build/linux/arcode` |
+| `UnsupportedApiError ... native` or follow-up prompts stuck on `Working` | tree still carries the old stock npm `1.19.6` engine; re-fetch with `node scripts/fetch-engine.mjs --target <tree>/desktop-pkg/resources --force --source github --version 2.6.7`, re-run the patcher and verify |
 | `Desktop IPC handler failed` on a tree built before the shim | same repair as above, or rebuild with `scripts/build-linux.sh` |
 | Launcher prints `application directory not found` | run the staged `build/linux/arcode/arcode`, not a copied launcher |

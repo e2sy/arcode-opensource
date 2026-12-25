@@ -163,8 +163,8 @@ fi
 
 # --- 3b. helper binaries ------------------------------------------------------
 # wireproxy and curl-impersonate are optional: the bridge also accepts them
-# from PATH. Tor has no static Linux build, so it stays a distro package
-# unless a tor binary is dropped in deps/tor by hand.
+# from PATH. Tor has no static Linux build, so it stays a distro package:
+# the .deb recommends tor and the launcher offers to install it when missing.
 if [ "$skip_helpers" -eq 1 ]; then
     printf '\n[3b] Helper binaries skipped (--skip-helpers)\n'
 else
@@ -183,13 +183,19 @@ else
     # when it is absent, so resolving it is part of a correct build, not an
     # optional extra.
     engine_args=(--target "$out/desktop-pkg/resources" --arch "$arch")
+    # Linux releases default to the verified official v2.6.7 engine. An explicit
+    # --engine-from/source/version still overrides this pin.
+    if [ -z "$engine_from" ] && [ -z "$engine_source" ] && [ -z "$engine_version" ]; then
+        engine_source=github
+        engine_version=2.6.7
+    fi
     [ -n "$engine_version" ] && engine_args+=(--version "$engine_version")
     [ -n "$engine_from" ] && engine_args+=(--from "$engine_from")
     [ -n "$engine_source" ] && engine_args+=(--source "$engine_source")
     if ! node scripts/fetch-engine.mjs "${engine_args[@]}"; then
         die 'engine binary not resolved; the app would crash with ENOENT.
   fix one of:
-    - run with network access so the npm source works
+    - run with network access so the pinned official GitHub release resolves
     - place a Linux build at vendor/opencode-cli-linux-'"$arch"'
     - pass --engine-from /path/to/opencode
     - pass --skip-engine to build without it (the app will not start sessions)'
@@ -197,6 +203,11 @@ else
 fi
 
 install -m 755 -- "$repo/launcher/linux/arcode" "$out/arcode"
+install -m 644 -- "$repo/launcher/linux/tor-install.cjs" "$out/tor-install.cjs"
+rm -rf -- "$out/tor-prompt"
+mkdir -p -- "$out/tor-prompt"
+install -m 644 -- "$repo/launcher/linux/tor-prompt/package.json" \
+    "$repo/launcher/linux/tor-prompt/main.cjs" "$out/tor-prompt/"
 printf '%s\n' "$app_version" > "$out/VERSION"
 printf '  launcher: %s\n' "$out/arcode"
 

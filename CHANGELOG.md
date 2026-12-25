@@ -7,6 +7,15 @@ application's own version scheme (see `app/VERSION`).
 
 ### Added
 
+- **Linux Tor install prompt and `.deb` recommendation.** The `.deb` now
+  declares `Recommends: tor`, so `apt install` brings in Tor with the package.
+  When Tor is still missing (AppImage, tarball or `dpkg -i` without recommends),
+  the launcher shows an **Install Tor?** prompt with the distro-specific
+  command (`apt`, `dnf`, `pacman`, `zypper`, `apk`, `xbps`, `eopkg`; guidance
+  for Gentoo and NixOS). The prompt offers `pkexec` auto-install, copy command,
+  Tor's download guide and "Don't ask again"
+  (`~/.config/arcode/no-tor-prompt`); `ARCODE_NO_TOR_PROMPT=1` skips it. Tor on
+  `PATH` or in `deps/tor/` suppresses the prompt.
 - **Usage limits and meter** (`docs/USAGE-LIMITS.md`). The egress bridge keeps
   a local prompt ledger and can refuse prompts once a budget is spent.
   - `arcode-usage.json` beside `arcode-egress.json`: daily requests/tokens,
@@ -32,6 +41,47 @@ application's own version scheme (see `app/VERSION`).
 
 ### Fixed
 
+- **Linux stock-engine chat (`native` API models and follow-up prompts).**
+  Linux builds/installs now pin the official `sst/opencode` GitHub release
+  **`v2.6.7`** instead of npm `1.19.6`. The old stock engine was missing the
+  API needed for native API models (`UnsupportedApiError ... native`) and
+  follow-up prompts.
+  `scripts/fetch-engine.mjs` supports `--source github --version 2.6.7` and
+  the build, installer and `npm run engine:linux` default to that pin; the
+  patcher keeps the stock shim + egress bridge on every tree and
+  `verify-linux.sh` requires the `2.6.7` version/hash.
+- **Linux reset cleanup ignored XDG paths and left the engine running.**
+  `executeResetLimit()` ran Windows `taskkill /F /IM opencode-cli.exe` on
+  Linux and hardcoded `~/.config` / `~/.local/state` / `~/.local/share`.
+  The reset engine now honors `XDG_CONFIG_HOME`, `XDG_STATE_HOME` and
+  `XDG_DATA_HOME`, validates the recorded bridge PID/loopback URL and
+  `/proc/<pid>/cmdline` (`egress-bridge.mjs` / `bridge-app` + exact
+  `--state` path), sends `SIGTERM` on non-Windows, and removes the XDG state
+  file. Windows semantics are unchanged.
+- **Linux auto-continue after a limit reset could never start.** The reset
+  engine resolved its CLI binary as `opencode-cli.exe` only, while Linux ships
+  `resources/opencode-cli` with no `.exe`. After a reset/relaunch the resume
+  pass returned silently with the queued chat still waiting. It now checks the
+  platform names from the main-process resolver (`opencode-cli.exe` /
+  `opencode.exe` on Windows, `opencode-cli` / `opencode` elsewhere) under
+  `app/resources` and `process.resourcesPath`.
+- **Older engine crashes on a `session_v2` database (`Database is not empty
+  and has no session table`).** After a newer engine migrates the shared
+  database, a bundled engine that only knows the legacy `session` table exits
+  before listening. `packaging/egress-bridge.mjs` now recovers once on that
+  exact error: it moves `opencode.db*` and `opencode-local.db*` into
+  `db-backup-<timestamp>` (the same layout as `scripts/repair-db.ps1`), logs
+  the backup path, and retries the engine with a fresh database. Old data is
+  preserved in the backup folder.
+- **`Schema validation failed: Skill.ID`.** The `/api/skill` Skill.Info
+  rewrite in the bridge was skipped when the engine compressed the response,
+  so a stock payload reached the renderer without `id`. The bridge now forces
+  `accept-encoding: identity` for `/api/skill` before proxying.
+- **`h(...).filter is not a function` in the worktree picker.** The stock
+  HTML fallback for `/api/worktree` returned `{location,data:[]}` while the
+  renderer expects a raw `Worktree.List` array, and the route's selector
+  returned missing/non-array `worktrees`/`items` unchecked. The compat route
+  now answers `[]` and the selector falls back to `[]`.
 - **ECONNREFUSED through a dead egress proxy port.** The reset engine's
   loopback proxy listener was only started when WARP already had a full-tunnel
   IPv6 address, and it was closed and re-bound on every lane rebind; in
