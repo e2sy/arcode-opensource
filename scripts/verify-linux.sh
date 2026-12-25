@@ -154,8 +154,15 @@ if [ -n "$app" ]; then
     else
         skip 'engine present without .hash'
     fi
+    engine_version=
     if [ -f "$app/desktop-pkg/resources/opencode-cli.version" ]; then
-        pass "engine version recorded: $(tr -d '[:space:]' < "$app/desktop-pkg/resources/opencode-cli.version")"
+        engine_version=$(tr -d '[:space:]' < "$app/desktop-pkg/resources/opencode-cli.version")
+        pass "engine version recorded: $engine_version"
+        if [ "$engine_version" = '2.6.7' ]; then
+            pass 'engine version is the verified official OpenCode v2.6.7 pin'
+        else
+            fail "engine version $engine_version is not the verified official 2.6.7 pin"
+        fi
     else
         fail 'engine version file missing: desktop-pkg/resources/opencode-cli.version'
     fi
@@ -171,20 +178,18 @@ if [ -n "$app" ]; then
             fail 'missing packaging/stock-engine-service.js'
         fi
         service_chunk=$(find "$app/desktop-pkg/out/main" -maxdepth 1 -name 'service-*.js' -type f 2>/dev/null | head -n 1)
+        bridge_file=$app/desktop-pkg/resources/egress-bridge.mjs
         if [ -z "$service_chunk" ]; then
             fail 'service chunk missing: desktop-pkg/out/main/service-*.js'
-        elif grep -aq -- '--service' "$engine"; then
-            if grep -q 'serve`,`--service`' "$service_chunk"; then
-                pass 'engine accepts --service; fork service client kept'
-            else
-                fail 'engine accepts --service but the chunk was replaced with the stock shim'
-            fi
+        elif grep -q 'stock-engine service shim' "$service_chunk"; then
+            pass 'service chunk carries the stock-engine shim (used for every Linux engine)'
         else
-            if grep -q 'stock-engine service shim' "$service_chunk"; then
-                pass 'stock engine; service chunk carries the shim'
-            else
-                fail 'stock engine without the service shim; sessions fail with "Server process exited with code 1"'
-            fi
+            fail 'service chunk missing the stock-engine shim; the egress bridge will not front the engine'
+        fi
+        if [ -f "$bridge_file" ] && grep -q 'arcode-open-source: local egress bridge' "$bridge_file"; then
+            pass 'egress bridge staged in desktop-pkg/resources'
+        else
+            fail 'egress bridge missing or unmarked: desktop-pkg/resources/egress-bridge.mjs'
         fi
     fi
 

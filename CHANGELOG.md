@@ -32,6 +32,23 @@ application's own version scheme (see `app/VERSION`).
 
 ### Fixed
 
+- **Linux stock-engine chat (`native` API models and follow-up prompts).**
+  Linux builds/installs now pin the official `sst/opencode` GitHub release
+  **`v2.6.7`** instead of npm `1.19.6`. The old stock engine was missing the
+  API needed for native API models (`UnsupportedApiError ... native`) and
+  follow-up prompts.
+  `scripts/fetch-engine.mjs` supports `--source github --version 2.6.7` and
+  the build, installer and `npm run engine:linux` default to that pin; the
+  patcher keeps the stock shim + egress bridge on every tree and
+  `verify-linux.sh` requires the `2.6.7` version/hash.
+- **Linux reset cleanup ignored XDG paths and left the engine running.**
+  `executeResetLimit()` ran Windows `taskkill /F /IM opencode-cli.exe` on
+  Linux and hardcoded `~/.config` / `~/.local/state` / `~/.local/share`.
+  The reset engine now honors `XDG_CONFIG_HOME`, `XDG_STATE_HOME` and
+  `XDG_DATA_HOME`, validates the recorded bridge PID/loopback URL and
+  `/proc/<pid>/cmdline` (`egress-bridge.mjs` / `bridge-app` + exact
+  `--state` path), sends `SIGTERM` on non-Windows, and removes the XDG state
+  file. Windows semantics are unchanged.
 - **Linux auto-continue after a limit reset could never start.** The reset
   engine resolved its CLI binary as `opencode-cli.exe` only, while Linux ships
   `resources/opencode-cli` with no `.exe`. After a reset/relaunch the resume

@@ -183,13 +183,19 @@ else
     # when it is absent, so resolving it is part of a correct build, not an
     # optional extra.
     engine_args=(--target "$out/desktop-pkg/resources" --arch "$arch")
+    # Linux releases default to the verified official v2.6.7 engine. An explicit
+    # --engine-from/source/version still overrides this pin.
+    if [ -z "$engine_from" ] && [ -z "$engine_source" ] && [ -z "$engine_version" ]; then
+        engine_source=github
+        engine_version=2.6.7
+    fi
     [ -n "$engine_version" ] && engine_args+=(--version "$engine_version")
     [ -n "$engine_from" ] && engine_args+=(--from "$engine_from")
     [ -n "$engine_source" ] && engine_args+=(--source "$engine_source")
     if ! node scripts/fetch-engine.mjs "${engine_args[@]}"; then
         die 'engine binary not resolved; the app would crash with ENOENT.
   fix one of:
-    - run with network access so the npm source works
+    - run with network access so the pinned official GitHub release resolves
     - place a Linux build at vendor/opencode-cli-linux-'"$arch"'
     - pass --engine-from /path/to/opencode
     - pass --skip-engine to build without it (the app will not start sessions)'

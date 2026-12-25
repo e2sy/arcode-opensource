@@ -119,7 +119,7 @@ if [ -x "$app_target/desktop-pkg/resources/opencode-cli" ]; then
 elif [ "$dry_run" -eq 1 ]; then
     printf '  would resolve the engine binary into %s\n' "$app_target/desktop-pkg/resources"
 elif command -v node >/dev/null 2>&1; then
-    if ! node "$repo/scripts/fetch-engine.mjs" --target "$app_target/desktop-pkg/resources"; then
+    if ! node "$repo/scripts/fetch-engine.mjs" --target "$app_target/desktop-pkg/resources" --source github --version 2.6.7; then
         printf 'install.sh: engine not resolved. The window opens; sessions cannot start.\n' >&2
         printf 'install.sh: retry with network access, or place a Linux CLI build in vendor/\n' >&2
     fi

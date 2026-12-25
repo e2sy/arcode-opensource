@@ -94,12 +94,16 @@ Or, for a package install: `sudo apt remove arcode`.
 ## Engine binary
 
 The engine (`resources/opencode-cli`) is resolved at build and install time
-from npm (`opencode-linux-<arch>`), a GitHub release, or `vendor/`. If it is
-missing after an upgrade the window still opens but sessions fail with
-`spawn ... ENOENT`. Fix it in place:
+from the pinned official `sst/opencode` GitHub release **`v2.6.7`**, or an
+explicit vendor/npm override. If it is missing after an upgrade the window
+still opens but sessions fail with `spawn ... ENOENT`. Fix it in place:
 
 ```bash
-node scripts/fetch-engine.mjs --target ~/.local/lib/arcode/desktop-pkg/resources
+node scripts/fetch-engine.mjs --target ~/.local/lib/arcode/desktop-pkg/resources --source github --version 2.6.7
+node scripts/apply-opensource-patch.mjs ~/.local/lib/arcode
 ```
+
+Linux chat requires `v2.6.7`; the old npm `1.19.6` engine lacks the REST/chat
+API needed for `native` API models and follow-up prompts.
 
 The launcher also seeds it from an `opencode` CLI on `PATH`.
