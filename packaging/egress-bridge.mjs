@@ -33,6 +33,7 @@ import fsp from 'node:fs/promises'
 import path from 'node:path'
 import os from 'node:os'
 import crypto from 'node:crypto'
+import zlib from 'node:zlib'
 import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 
@@ -1462,6 +1463,34 @@ function isHtmlResponse(upstream) {
   return type.includes('text/html')
 }
 
+const ENGINE_COMPRESSION_DECODERS = {
+  gzip: zlib.gunzipSync,
+  'x-gzip': zlib.gunzipSync,
+  deflate: zlib.inflateSync,
+  br: zlib.brotliDecompressSync,
+}
+
+// The stock engine compresses /api/skill once the payload grows past ~1 KB
+// (the user's installed skill list). Ask it for identity encoding up front,
+// and decode gzip/deflate/br if it answers compressed anyway, so the skill
+// normalizer sees JSON instead of opaque bytes and the renderer never gets a
+// raw stock entry without Skill.Info id/path.
+function decodeCompressedBody(raw, contentEncoding) {
+  const encodings = String(contentEncoding ?? '')
+    .toLowerCase()
+    .split(',')
+    .map((value) => value.trim())
+    .filter((value) => value && value !== 'identity')
+  if (encodings.length === 0) return raw
+  let out = raw
+  for (const encoding of encodings.reverse()) {
+    const decode = ENGINE_COMPRESSION_DECODERS[encoding]
+    if (!decode) return null
+    out = decode(out)
+  }
+  return out
+}
+
 // The stock engine answers /api/skill with {location, data:[{name, description,
 // location, content}]}, but the fork renderer decodes each entry as
 // Skill.Info: id (Skill.ID string) and path (string) are required, and
@@ -1501,6 +1530,320 @@ function normalizeSkillPayload(parsed) {
   })
   if (!changed) return null
   return isArray ? data : { ...parsed, data }
+}
+
+// --- stock engine 1.19.x compatibility -----------------------------------
+//
+// Two stock-engine behaviours break the fork renderer:
+//   1. Every opencode free model is advertised as `api.type: "native"`, which
+//      the stock session runner rejects with UnsupportedApiError. Only the
+//      aisdk shape runs. A global model-provider override turns them into
+//      @ai-sdk/openai-compatible entries; project config and env overrides do
+//      not merge into the built-in `opencode` catalog, so the global config
+//      file is the only effective place for it.
+//   2. Real-time events stream as `session.next.*`; the fork reducer only
+//      understands `session.*`. Translating them at the bridge keeps the UI
+//      out of its endless "Working" state between prompts.
+
+const OPENCODE_NATIVE_API = 'https://opencode.ai/inference/openai/v1'
+const OPENCODE_NATIVE_PROVIDER = {
+  npm: '@ai-sdk/openai-compatible',
+  api: OPENCODE_NATIVE_API,
+}
+const OPENCODE_NATIVE_FALLBACK_IDS = [
+  'big-pickle', 'grok-code', 'deepseek-v4.1-flash-free', 'deepseek-v4-flash-free',
+  'flint-v1.1-free', 'flint-40b-free', 'iceman-free', 'hy4-flash-free',
+  'hy3-free', 'hy3-preview-free', 'glm-5-free', 'glm-5.3-flash-free',
+  'glm-4.7-free', 'kimi-k2.5-free', 'minimax-m3-free', 'minimax-m3.1-flash-free',
+  'minimax-m2.5-free', 'minimax-m2.1-free', 'minimax-m2.5-free',
+  'longcat-2.5-free', 'longcat-2.0-free', 'mimo-v2.6-flash-free',
+  'mimo-v2.5-free', 'mimo-v2-flash-free', 'mimo-v2-pro-free', 'mimo-v2-omni-free',
+  'nemotron-3.5-super-vl-free', 'nemotron-3.5-lightning-free',
+  'nemotron-3-ultra-free', 'nemotron-3-super-free', 'qwen3.6-plus-free',
+  'qwen4-max-free', 'step-5-preview-free', 'ling-3.1-flash-free', 'ling-3.0-flash-free',
+  'ling-3.0-tiny-free', 'ling-3.0-flash-fin-free', 'ling-2.6-flash-free',
+  'ring-2.6-1t-free', 'laguna-s-2.1-free', 'north-mini-code-free',
+  'seaglass-alpha-free', 'tidepool-alpha-free', 'pulse-alpha-free',
+  'inkling-2-small-free', 'll-alpha-free', 'cat-jam-free', 'exo-free', 'beam-free',
+  'fledge-alpha-free', 'space-bunny-free', 'trinity-large-preview-free',
+  'x-preview-f-free',
+]
+
+function stripJsonComments(text) {
+  let out = ''
+  let inString = false
+  let quote = ''
+  let escape = false
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i]
+    const next = text[i + 1]
+    if (inString) {
+      out += ch
+      if (escape) escape = false
+      else if (ch === '\\') escape = true
+      else if (ch === quote) inString = false
+      continue
+    }
+    if (ch === '"') {
+      inString = true
+      quote = ch
+      out += ch
+      continue
+    }
+    if (ch === '/' && next === '/') {
+      while (i < text.length && text[i] !== '\n') i += 1
+      out += '\n'
+      continue
+    }
+    if (ch === '/' && next === '*') {
+      i += 2
+      while (i < text.length && !(text[i] === '*' && text[i + 1] === '/')) i += 1
+      i += 1
+      continue
+    }
+    out += ch
+  }
+  return out.replace(/,\s*([}\]])/g, '$1')
+}
+
+function parseJsonObject(text) {
+  const raw = String(text ?? '').replace(/^\uFEFF/, '')
+  const trimmed = raw.trim()
+  if (!trimmed) return {}
+  const parsed = JSON.parse(stripJsonComments(trimmed))
+  return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {}
+}
+
+function nativeModelIdsFromCatalog(cacheHome) {
+  const ids = new Set()
+  const files = [
+    path.join(cacheHome, 'opencode', 'models.json'),
+    path.join(os.homedir(), '.cache', 'opencode', 'models.json'),
+  ]
+  for (const file of files) {
+    try {
+      const catalog = JSON.parse(fs.readFileSync(file, 'utf8'))
+      const models = catalog?.opencode?.models
+      if (!models || typeof models !== 'object') continue
+      for (const [id, model] of Object.entries(models)) {
+        const provider = model?.provider
+        if (provider && typeof provider === 'object' && provider.api && !provider.npm) ids.add(id)
+        else if (!provider || typeof provider !== 'object' || !provider.npm) ids.add(id)
+      }
+      if (ids.size) break
+    } catch {}
+  }
+  // Only native entries lack an explicit provider.npm. If the cache is old or
+  // missing, the fallback list covers the free tier the UI selects by default.
+  if (ids.size === 0) for (const id of OPENCODE_NATIVE_FALLBACK_IDS) ids.add(id)
+  return ids
+}
+
+// `env` is the engine environment (XDG_CONFIG_HOME may be supplied by the
+// launcher). Merge overrides into the existing global config instead of
+// replacing it, and leave explicit user model.provider blocks untouched.
+export function ensureStockNativeModelConfig(env = process.env) {
+  const configHome = env.XDG_CONFIG_HOME || path.join(env.HOME || os.homedir(), '.config')
+  const cacheHome = env.XDG_CACHE_HOME || path.join(env.HOME || os.homedir(), '.cache')
+  const dir = path.join(configHome, 'opencode')
+  const file = path.join(dir, 'opencode.jsonc')
+  const fallback = path.join(dir, 'opencode.json')
+  const target = fs.existsSync(file) ? file : fs.existsSync(fallback) ? fallback : file
+  let config = {}
+  try {
+    if (fs.existsSync(target)) config = parseJsonObject(fs.readFileSync(target, 'utf8'))
+  } catch {
+    return { file: target, changed: false, modelCount: 0 }
+  }
+  const provider = config.provider && typeof config.provider === 'object' && !Array.isArray(config.provider)
+    ? { ...config.provider }
+    : {}
+  const opencode = provider.opencode && typeof provider.opencode === 'object' && !Array.isArray(provider.opencode)
+    ? { ...provider.opencode }
+    : {}
+  const models = opencode.models && typeof opencode.models === 'object' && !Array.isArray(opencode.models)
+    ? { ...opencode.models }
+    : {}
+  let changed = false
+  let modelCount = 0
+  for (const id of nativeModelIdsFromCatalog(cacheHome)) {
+    const existing = models[id] && typeof models[id] === 'object' && !Array.isArray(models[id])
+      ? models[id]
+      : {}
+    const existingProvider = existing.provider
+    if (existingProvider && typeof existingProvider === 'object' && existingProvider.npm) {
+      modelCount += 1
+      continue
+    }
+    models[id] = { ...existing, provider: { ...OPENCODE_NATIVE_PROVIDER, ...(existingProvider ?? {}) } }
+    changed = true
+    modelCount += 1
+  }
+  if (!changed) return { file: target, changed: false, modelCount }
+  opencode.models = models
+  provider.opencode = opencode
+  config.provider = provider
+  if (!config.$schema) config.$schema = 'https://opencode.ai/config.json'
+  fs.mkdirSync(path.dirname(target), { recursive: true })
+  const tmp = `${target}.arcode-tmp-${process.pid}`
+  fs.writeFileSync(tmp, JSON.stringify(config, null, 2) + '\n', 'utf8')
+  fs.renameSync(tmp, target)
+  return { file: target, changed: true, modelCount }
+}
+
+function stockEventTimestamp(evt) {
+  const raw = evt?.data?.timestamp ?? evt?.created
+  const n = Number(raw)
+  return Number.isFinite(n) && n > 0 ? n : Date.now()
+}
+
+function uiEvent(evt, type, data, created = stockEventTimestamp(evt)) {
+  const out = { id: evt?.id, type, data, created }
+  if (evt?.location !== undefined) out.location = evt.location
+  if (evt?.durable !== undefined) out.durable = evt.durable
+  return out
+}
+
+// Translate one stock `session.next.*` event into the fork reducer's
+// `session.*` vocabulary. Returns an array because one stock step boundary is
+// two fork events (the step row plus the execution running/idle transition).
+export function translateStockEvent(evt) {
+  if (!evt || typeof evt !== 'object' || typeof evt.type !== 'string') return []
+  if (!evt.type.startsWith('session.next.')) return [evt]
+  const data = evt.data && typeof evt.data === 'object' ? evt.data : {}
+  const created = stockEventTimestamp(evt)
+  const sessionID = data.sessionID
+  const stepStarted = () => ({ ...data, started: data.started ?? data.timestamp ?? created })
+  switch (evt.type) {
+    case 'session.next.step.started':
+      return [
+        uiEvent(evt, 'session.execution.started', { sessionID, timestamp: data.timestamp ?? created }, created),
+        uiEvent(evt, 'session.step.started', stepStarted(), created),
+      ]
+    case 'session.next.step.ended':
+      return [
+        uiEvent(evt, 'session.step.ended', { ...data, completed: created }, created),
+        uiEvent(evt, 'session.execution.succeeded', { sessionID, timestamp: data.timestamp ?? created }, created),
+      ]
+    case 'session.next.step.failed':
+      return [
+        uiEvent(evt, 'session.step.failed', { ...data }, created),
+        uiEvent(evt, 'session.execution.failed', { sessionID, timestamp: data.timestamp ?? created, error: data.error }, created),
+      ]
+    case 'session.next.text.started':
+    case 'session.next.text.delta':
+    case 'session.next.text.ended':
+      return [uiEvent(evt, evt.type.replace('session.next.', 'session.'), { ...data }, created)]
+    case 'session.next.reasoning.started':
+    case 'session.next.reasoning.delta':
+    case 'session.next.reasoning.ended':
+      return [uiEvent(evt, evt.type.replace('session.next.', 'session.'), { ...data }, created)]
+    case 'session.next.tool.input.started':
+      return [uiEvent(evt, 'session.tool.input.started', { ...data, id: data.callID, name: data.name }, created)]
+    case 'session.next.tool.input.delta':
+      return [uiEvent(evt, 'session.tool.input.delta', { ...data, id: data.callID }, created)]
+    case 'session.next.tool.input.ended':
+      return [uiEvent(evt, 'session.tool.input.ended', { ...data, id: data.callID }, created)]
+    case 'session.next.tool.called':
+      return [uiEvent(evt, 'session.tool.called', { ...data, id: data.callID, name: data.tool, executed: data.provider?.executed ?? data.executed, metadata: data.provider?.metadata ?? data.metadata }, created)]
+    case 'session.next.tool.progress':
+      return [uiEvent(evt, 'session.tool.progress', { ...data, id: data.callID }, created)]
+    case 'session.next.tool.success':
+      return [uiEvent(evt, 'session.tool.success', { ...data, id: data.callID, executed: data.provider?.executed ?? data.executed, metadata: data.provider?.metadata ?? data.metadata }, created)]
+    case 'session.next.tool.failed':
+      return [uiEvent(evt, 'session.tool.failed', { ...data, id: data.callID, executed: data.provider?.executed ?? data.executed, metadata: data.provider?.metadata ?? data.metadata }, created)]
+    case 'session.next.synthetic':
+      return [uiEvent(evt, 'session.synthetic', { ...data }, created)]
+    case 'session.next.agent.switched':
+      return [uiEvent(evt, 'session.agent.selected', { sessionID, agent: data.agent }, created)]
+    case 'session.next.model.switched':
+      return [uiEvent(evt, 'session.model.selected', { sessionID, model: data.model }, created)]
+    case 'session.next.prompt.admitted':
+      return [uiEvent(evt, 'session.inbox.delivered', { sessionID, inboxID: data.messageID }, created)]
+    case 'session.next.prompted':
+      return [uiEvent(evt, 'session.inbox.enqueued', {
+        sessionID, inboxID: data.messageID,
+        item: { type: 'user', delivery: data.delivery ?? 'steer', payload: { text: data.prompt?.text ?? '', ...(data.prompt ?? {}) } },
+      }, created)]
+    case 'session.next.retried':
+      {
+        const assistantMessageID = data.assistantMessageID ?? data.messageID
+        if (!assistantMessageID) return []
+        return [uiEvent(evt, 'session.retry.scheduled', { sessionID, assistantMessageID, attempt: data.attempt, at: created, error: data.error }, created)]
+      }
+    case 'session.next.compaction.started':
+      return [uiEvent(evt, 'session.compaction.started', { sessionID, inputID: data.messageID, reason: data.reason }, created)]
+    case 'session.next.compaction.delta':
+      return [uiEvent(evt, 'session.compaction.delta', { sessionID, inputID: data.messageID, text: data.text ?? data.delta ?? '' }, created)]
+    case 'session.next.compaction.ended':
+      return [uiEvent(evt, 'session.compaction.ended', { sessionID, inputID: data.messageID, reason: data.reason, text: data.text, recent: data.recent }, created)]
+    case 'session.next.shell.started':
+      return [uiEvent(evt, 'session.shell.started', { ...data, id: data.callID }, created)]
+    case 'session.next.shell.ended':
+      return [uiEvent(evt, 'session.shell.ended', { ...data, id: data.callID }, created)]
+    default:
+      return []
+  }
+}
+
+function sseFrameToEvents(frame) {
+  const lines = frame.split(/\r?\n/)
+  const dataLines = []
+  const kept = []
+  let hasNonDataField = false
+  for (const line of lines) {
+    if (line.startsWith('data:')) dataLines.push(line.slice(5).replace(/^ /, ''))
+    else if (line.startsWith(':')) kept.push(line)
+    else if (line.trim()) { hasNonDataField = true; kept.push(line) }
+  }
+  if (dataLines.length === 0) return [kept.length ? kept.join('\n') : frame]
+  let parsed
+  try { parsed = JSON.parse(dataLines.join('\n')) } catch { return [frame] }
+  if (!parsed || typeof parsed !== 'object') return [frame]
+  const translated = translateStockEvent(parsed)
+  if (translated.length === 0) return []
+  if (translated.length === 1 && translated[0] === parsed && !hasNonDataField) return [frame]
+  return translated.map((event) => `data: ${JSON.stringify(event)}`)
+}
+
+function pipeTranslatedSse(upstream, res) {
+  const headersOut = { ...upstream.headers }
+  delete headersOut['content-length']
+  delete headersOut['content-encoding']
+  delete headersOut['transfer-encoding']
+  headersOut['content-type'] = headersOut['content-type'] || 'text/event-stream; charset=utf-8'
+  headersOut['cache-control'] = 'no-cache, no-transform'
+  headersOut['x-accel-buffering'] = 'no'
+  res.writeHead(upstream.statusCode ?? 200, headersOut)
+  if (typeof res.flushHeaders === 'function') res.flushHeaders()
+  let pending = ''
+  const writeFrame = (frame) => {
+    if (!frame.trim()) return
+    const out = sseFrameToEvents(frame)
+    if (out.length === 0) return
+    const payload = out.join('\n\n') + '\n\n'
+    if (!res.write(payload)) {
+      upstream.pause()
+      res.once('drain', () => upstream.resume())
+    }
+  }
+  upstream.setEncoding('utf8')
+  upstream.on('data', (chunk) => {
+    pending += chunk
+    let idx
+    while ((idx = pending.search(/\r?\n\r?\n/)) >= 0) {
+      const match = /\r?\n\r?\n/.exec(pending.slice(idx))
+      const frame = pending.slice(0, idx)
+      pending = pending.slice(idx + match[0].length)
+      writeFrame(frame)
+    }
+  })
+  upstream.on('end', () => {
+    if (pending.trim()) writeFrame(pending)
+    if (!res.writableEnded) res.end()
+  })
+  upstream.on('error', () => { if (!res.writableEnded) res.end() })
+  res.on('close', () => { try { upstream.destroy() } catch {} })
 }
 
 // The fork engine generates a random server password when none is supplied
@@ -1828,6 +2171,13 @@ function proxyToEngine(req, res, upstreamUrl, body, authHeader) {
   const headers = { ...req.headers }
   delete headers.host
   delete headers.connection
+  if (req.method === 'GET' && target.pathname === '/api/skill') {
+    // Force an uncompressed body so the skill normalizer always runs; a
+    // compressed stock response used to skip it and crash the renderer.
+    headers['accept-encoding'] = 'identity'
+    delete headers['if-none-match']
+    delete headers['if-modified-since']
+  }
   if (authHeader) headers.authorization = authHeader
   const forwarded = http.request(
     {
@@ -1838,6 +2188,14 @@ function proxyToEngine(req, res, upstreamUrl, body, authHeader) {
       headers,
     },
     (upstream) => {
+      const sseTarget =
+        req.method === 'GET' &&
+        /^\/(?:api|global)(?:\/session\/[^/]+)?\/event$/.test(target.pathname) &&
+        String(upstream.headers['content-type'] ?? '').toLowerCase().includes('text/event-stream')
+      if (sseTarget) {
+        pipeTranslatedSse(upstream, res)
+        return
+      }
       const promptTarget = req.method === 'POST' && /^\/api\/session\/[^/]+\/prompt$/.test(target.pathname)
       if (promptTarget && upstream.statusCode === 400) {
         const chunks = []
@@ -1886,8 +2244,7 @@ function proxyToEngine(req, res, upstreamUrl, body, authHeader) {
       // Stock engines return /api/skill in their own schema; rewrite it into
       // the fork renderer's Skill.Info shape before the renderer decodes it.
       const skillTarget = req.method === 'GET' && target.pathname === '/api/skill'
-      const skillEncoding = String(upstream.headers['content-encoding'] ?? '').toLowerCase()
-      if (skillTarget && upstream.statusCode === 200 && !isHtmlResponse(upstream) && (!skillEncoding || skillEncoding === 'identity')) {
+      if (skillTarget && upstream.statusCode === 200 && !isHtmlResponse(upstream)) {
         const chunks = []
         let size = 0
         upstream.on('data', (chunk) => {
@@ -1896,19 +2253,32 @@ function proxyToEngine(req, res, upstreamUrl, body, authHeader) {
         })
         upstream.on('end', () => {
           const raw = Buffer.concat(chunks)
-          let normalized = null
-          try {
-            normalized = normalizeSkillPayload(JSON.parse(raw.toString('utf8')))
-          } catch {}
-          if (!normalized) {
+          let decoded = raw
+          let decodedOk = true
+          const encoding = upstream.headers['content-encoding']
+          if (encoding) {
+            try {
+              const result = decodeCompressedBody(raw, encoding)
+              if (result === null) decodedOk = false
+              else decoded = result
+            } catch {
+              decodedOk = false
+            }
+          }
+          if (!decodedOk) {
             res.writeHead(upstream.statusCode, upstream.headers)
             res.end(raw)
             return
           }
-          const payload = Buffer.from(JSON.stringify(normalized), 'utf8')
+          let normalized = null
+          try {
+            normalized = normalizeSkillPayload(JSON.parse(decoded.toString('utf8')))
+          } catch {}
+          const payload = normalized ? Buffer.from(JSON.stringify(normalized), 'utf8') : decoded
           const headersOut = { ...upstream.headers }
           delete headersOut['content-encoding']
           delete headersOut['transfer-encoding']
+          delete headersOut['content-length']
           headersOut['content-length'] = String(payload.length)
           res.writeHead(upstream.statusCode, headersOut)
           res.end(payload)
@@ -1959,6 +2329,9 @@ function startEngine(opts, egressProxyUrl = null) {
     if (!env.XDG_STATE_HOME) env.XDG_STATE_HOME = path.join(home, '.local', 'state')
     if (!env.XDG_CACHE_HOME) env.XDG_CACHE_HOME = path.join(home, '.cache')
     if (!env.XDG_DATA_HOME) env.XDG_DATA_HOME = path.join(home, '.local', 'share')
+    try {
+      ensureStockNativeModelConfig(env)
+    } catch {}
   }
   if (egressProxyUrl) {
     env.HTTP_PROXY = egressProxyUrl

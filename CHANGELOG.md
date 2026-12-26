@@ -32,6 +32,21 @@ application's own version scheme (see `app/VERSION`).
 
 ### Fixed
 
+- **Linux chat follow-ups stalled on "Working" forever (#15).** The stock
+  engine (1.19.x) streams `session.next.*` events while the fork renderer
+  reducer consumes `session.*`; the bridge now translates the event stream on
+  `/api/event` (step/execution, text, reasoning, tool, inbox, compaction,
+  shell and agent/model switches), keeping heartbeats intact.
+- **Linux native API models failed with `UnsupportedApiError` (#15).** The
+  bridge merges `@ai-sdk/openai-compatible` provider overrides for every
+  cached `opencode` native model into the global `opencode.jsonc` before
+  spawning a stock engine, preserving user providers and converting all
+  advertised native models to `aisdk`.
+- **Linux `Skill.ID` schema crash persisted after 6eeeb3c (#24).** The stock
+  engine gzips `/api/skill` once the payload grows; the bridge now forces
+  identity encoding, strips conditional GET headers, decodes gzip/deflate/br
+  as a fallback, and normalizes the payload before the renderer sees it.
+
 - **ECONNREFUSED through a dead egress proxy port.** The reset engine's
   loopback proxy listener was only started when WARP already had a full-tunnel
   IPv6 address, and it was closed and re-bound on every lane rebind; in

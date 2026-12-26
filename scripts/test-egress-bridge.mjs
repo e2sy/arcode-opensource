@@ -19,7 +19,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
-import { warpStatusConnected } from '../packaging/egress-bridge.mjs'
+import { warpStatusConnected, translateStockEvent, ensureStockNativeModelConfig } from '../packaging/egress-bridge.mjs'
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const BRIDGE = path.join(repo, 'packaging', 'egress-bridge.mjs')
@@ -97,6 +97,7 @@ await check('shim and bridge sources carry their markers', () => {
 const stub = path.join(root, 'stub-engine.mjs')
 await fsp.writeFile(stub, [
   "import http from 'node:http'",
+  "import zlib from 'node:zlib'",
   "const args = process.argv.slice(2)",
   "if (!args.includes('serve')) process.exit(1)",
   "if (args.includes('--service')) process.exit(1)",
@@ -104,8 +105,27 @@ await fsp.writeFile(stub, [
   "const port = idx === -1 ? 0 : Number(args[idx + 1])",
   "http.createServer((req, res) => {",
   "  if (req.url === '/api/ping') { res.writeHead(200, {'content-type':'text/plain'}); res.end('pong'); return }",
-  "  if (req.url.startsWith('/api/skill')) { res.writeHead(200, {'content-type':'application/json'}); res.end(JSON.stringify({location:{directory:'/tmp'},data:[{name:'demo-skill',description:'stock engine shape',location:'/builtin/demo-skill.md',content:'body'}]})); return }",
+  "  if (req.url.startsWith('/api/skill')) {",
+  "    const payload = Buffer.from(JSON.stringify({location:{directory:'/tmp'},data:[{name:'demo-skill',description:'stock engine shape',location:'/builtin/demo-skill.md',content:'body'},{name:'customize-opencode',description:'builtin',location:'',content:'x'}]}), 'utf8')",
+  "    const accept = String(req.headers['accept-encoding'] ?? '')",
+  "    if (req.url.includes('force-gzip=1') || accept.includes('gzip')) { res.writeHead(200, {'content-type':'application/json','content-encoding':'gzip'}); res.end(zlib.gzipSync(payload)); return }",
+  "    res.writeHead(200, {'content-type':'application/json'}); res.end(payload); return",
+  "  }",
   "  if (req.url === '/api/stream') { res.writeHead(200, {'content-type':'text/event-stream'}); res.write('data: ok\\n\\n'); res.end(); return }",
+  "  if (req.url === '/api/event') {",
+  "    res.writeHead(200, {'content-type':'text/event-stream; charset=utf-8'});",
+  "    const t = 1700000000000",
+  "    const sid = 'ses_sse', mid = 'msg_sse', textId = 'text-0'",
+  "    const send = (id, type, data) => res.write('data: ' + JSON.stringify({id, type, data}) + '\\n\\n')",
+  "    send('evt_0', 'server.connected', {})",
+  "    res.write(': heartbeat\\n\\n')",
+  "    send('evt_1', 'session.next.step.started', {timestamp:t, sessionID:sid, assistantMessageID:mid, agent:'build', model:'mock/mock-model'})",
+  "    send('evt_2', 'session.next.text.started', {timestamp:t+1, sessionID:sid, assistantMessageID:mid, textID:textId})",
+  "    send('evt_3', 'session.next.text.delta', {timestamp:t+2, sessionID:sid, assistantMessageID:mid, textID:textId, delta:'hello'})",
+  "    send('evt_4', 'session.next.text.ended', {timestamp:t+3, sessionID:sid, assistantMessageID:mid, textID:textId, text:'hello'})",
+  "    send('evt_5', 'session.next.step.ended', {timestamp:t+4, sessionID:sid, assistantMessageID:mid, finish:'stop', cost:0, tokens:{input:10,output:5,reasoning:0,cache:{read:0,write:0}}})",
+  "    res.end(); return",
+  "  }",
   "  if (req.method === 'POST' && req.url.startsWith('/api/session/') && req.url.endsWith('/prompt')) {",
   "    let raw = ''",
   "    req.on('data', (chunk) => { raw += chunk })",
@@ -276,6 +296,68 @@ await check('engine requests and SSE streams are proxied', async () => {
   return 'HTTP + SSE proxied'
 })
 
+await check('stock session.next SSE events translate for the fork reducer', async () => {
+  const response = await fetch(bridgeUrl + '/api/event')
+  assert(response.status === 200, `event status ${response.status}`)
+  assert((response.headers.get('content-type') ?? '').includes('text/event-stream'), 'not an event stream')
+  const text = await response.text()
+  assert(text.includes('server.connected'), 'server.connected lost')
+  assert(text.includes(': heartbeat'), 'heartbeat comment lost')
+  assert(!text.includes('session.next.'), 'untranslated session.next event leaked')
+  const events = text
+    .split(/\n\n/)
+    .filter((f) => f.includes('data:'))
+    .map((f) => JSON.parse(f.split('\n').find((l) => l.startsWith('data:')).slice(5).trim()))
+  const types = events.map((e) => e.type)
+  assert(types.includes('session.execution.started'), 'execution.started missing')
+  assert(types.includes('session.step.started'), 'step.started missing')
+  assert(types.includes('session.text.delta'), 'text.delta missing')
+  assert(types.includes('session.step.ended'), 'step.ended missing')
+  assert(types.includes('session.execution.succeeded'), 'execution.succeeded missing')
+  const started = events.find((e) => e.type === 'session.step.started')
+  assert(started.data.started === 1700000000000 && started.created === 1700000000000, 'step.started timing missing')
+  const delta = events.find((e) => e.type === 'session.text.delta')
+  assert(delta.data.delta === 'hello' && delta.created === 1700000000002, 'text delta shape wrong')
+  return 'session.execution / step / text events translated'
+})
+
+await check('native opencode models are rewritten to aisdk in global config', async () => {
+  const cfgRoot = path.join(root, 'xdg-native')
+  const cacheDir = path.join(cfgRoot, 'cache', 'opencode')
+  const configDir = path.join(cfgRoot, 'config', 'opencode')
+  await fsp.mkdir(cacheDir, { recursive: true })
+  await fsp.mkdir(configDir, { recursive: true })
+  await fsp.writeFile(path.join(cacheDir, 'models.json'), JSON.stringify({
+    opencode: {
+      models: {
+        'native-one': { id: 'native-one', provider: { api: 'https://opencode.ai/inference/openai/v1' } },
+        'aisdk-one': { id: 'aisdk-one', provider: { npm: '@ai-sdk/openai', api: 'https://opencode.ai/inference/openai/v1' } },
+      },
+    },
+  }), 'utf8')
+  await fsp.writeFile(path.join(configDir, 'opencode.jsonc'), JSON.stringify({
+    provider: { custom: { npm: '@ai-sdk/openai-compatible', models: { keep: { name: 'Keep' } } } },
+  }), 'utf8')
+  const result = ensureStockNativeModelConfig({
+    HOME: cfgRoot,
+    XDG_CONFIG_HOME: path.join(cfgRoot, 'config'),
+    XDG_CACHE_HOME: path.join(cfgRoot, 'cache'),
+  })
+  assert(result.changed === true, 'config was not updated')
+  const saved = JSON.parse(fs.readFileSync(result.file, 'utf8'))
+  assert(saved.provider.custom.models.keep.name === 'Keep', 'existing provider clobbered')
+  assert(saved.provider.opencode.models['native-one'].provider.npm === '@ai-sdk/openai-compatible', 'native npm missing')
+  assert(saved.provider.opencode.models['native-one'].provider.api === 'https://opencode.ai/inference/openai/v1', 'native api missing')
+  assert(saved.provider.opencode.models['aisdk-one'] === undefined, 'aisdk model needlessly rewritten')
+  const second = ensureStockNativeModelConfig({
+    HOME: cfgRoot,
+    XDG_CONFIG_HOME: path.join(cfgRoot, 'config'),
+    XDG_CACHE_HOME: path.join(cfgRoot, 'cache'),
+  })
+  assert(second.changed === false, 'second run was not idempotent')
+  return 'merged native-one -> aisdk, custom preserved'
+})
+
 await check('stock HTML fallbacks on fork-only /api routes become JSON', async () => {
   const inbox = await fetch(bridgeUrl + '/api/session/ses_test/inbox')
   assert(inbox.status === 200, `inbox status ${inbox.status}`)
@@ -307,14 +389,35 @@ await check('stock /api/skill payload gains Skill.Info id and path', async () =>
   const response = await fetch(bridgeUrl + '/api/skill')
   assert(response.status === 200, `status ${response.status}`)
   const body = await response.json()
-  assert(Array.isArray(body.data) && body.data.length === 1, 'skill list missing')
-  const skill = body.data[0]
+  assert(Array.isArray(body.data) && body.data.length === 2, 'skill list missing')
+  const skill = body.data.find((item) => item.name === 'demo-skill')
+  assert(skill, 'demo-skill missing')
   assert(skill.id === 'demo-skill', `id not filled from name: ${skill.id}`)
   assert(skill.path === '/builtin/demo-skill.md', `path not filled from location: ${skill.path}`)
   assert(skill.content === 'body' && skill.description === 'stock engine shape', 'content/description dropped')
   assert(skill.autoinvoke === false, 'autoinvoke default missing')
+  const builtin = body.data.find((item) => item.name === 'customize-opencode')
+  assert(builtin, 'built-in skill missing')
+  assert(builtin.id === 'customize-opencode', `builtin id not filled: ${builtin.id}`)
+  assert(typeof builtin.path === 'string' && typeof builtin.autoinvoke === 'boolean', 'builtin shape incomplete')
   assert(body.location?.directory === '/tmp', 'envelope location lost')
   return 'id + path + autoinvoke added'
+})
+
+await check('gzip-compressed /api/skill is decoded before normalization', async () => {
+  const response = await fetch(bridgeUrl + '/api/skill?force-gzip=1', {
+    headers: { 'accept-encoding': 'gzip, deflate, br' },
+  })
+  assert(response.status === 200, `status ${response.status}`)
+  assert(!response.headers.get('content-encoding'), `content-encoding leaked: ${response.headers.get('content-encoding')}`)
+  const body = await response.json()
+  assert(Array.isArray(body.data) && body.data.length === 2, 'compressed skill list missing')
+  for (const skill of body.data) {
+    assert(typeof skill.id === 'string' && skill.id.length > 0, `${skill.name} missing Skill.ID`)
+    assert(typeof skill.path === 'string', `${skill.name} missing path`)
+    assert(typeof skill.autoinvoke === 'boolean', `${skill.name} missing autoinvoke`)
+  }
+  return 'gzip decoded and normalized'
 })
 
 await check('fork prompt bodies are translated for the stock engine', async () => {
