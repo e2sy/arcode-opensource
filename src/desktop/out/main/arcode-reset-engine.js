@@ -100,6 +100,61 @@ function _arcWarpV6(force) {
   _arcV6At = now;
   return best;
 }
+let _arcWarpLane = { at: 0, proxy: false, port: 0 };
+function _arcWarpLaneInfo(bin, force) {
+  const now = Date.now();
+  if (!force && now - _arcWarpLane.at < 5000) return _arcWarpLane;
+  let out = "";
+  if (bin) out = _arcOutput(bin, "settings", 8000);
+  const proxy = /Mode:\s*[^\r\n]*proxy/i.test(out) || /WarpProxy/i.test(out);
+  let port = 0;
+  const m = /WarpProxy[^\r\n]*port\s*(\d+)/i.exec(out);
+  if (m) port = Number(m[1]) || 0;
+  if (proxy && !port) port = 40000;
+  _arcWarpLane = { at: now, proxy, port };
+  return _arcWarpLane;
+}
+function _arcWarpProxyConnect(port, host, targetPort, timeoutMs = 12000) {
+  return new Promise((resolve, reject) => {
+    let sock;
+    try { sock = _arcNet.connect({ host: "127.0.0.1", port }); } catch (e) { reject(e); return; }
+    let done = false;
+    let buf = Buffer.alloc(0);
+    const timer = setTimeout(() => finish(new Error("warp proxy timeout")), timeoutMs);
+    function finish(err, value) {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      sock.removeListener("data", onData);
+      sock.removeListener("error", onError);
+      sock.removeListener("close", onClose);
+      if (err) { try { sock.destroy(); } catch {}; reject(err); return; }
+      resolve(value);
+    }
+    function onError(err) { finish(err || new Error("warp proxy error")); }
+    function onClose() { finish(new Error("warp proxy closed")); }
+    function onData(chunk) {
+      buf = Buffer.concat([buf, chunk]);
+      if (buf.length > 32768) { finish(new Error("warp proxy header overflow")); return; }
+      const idx = buf.indexOf("\r\n\r\n");
+      if (idx < 0) return;
+      const head = buf.slice(0, idx).toString("latin1");
+      if (!/^HTTP\/1\.[01]\s+2\d\d\b/.test(head)) { finish(new Error("warp proxy refused CONNECT")); return; }
+      const rest = buf.slice(idx + 4);
+      if (rest.length) { try { sock.unshift(rest); } catch {} }
+      sock.setNoDelay(true);
+      sock.setKeepAlive(true, 30000);
+      finish(null, sock);
+    }
+    sock.on("data", onData);
+    sock.once("error", onError);
+    sock.once("close", onClose);
+    sock.once("connect", () => {
+      const hostText = String(host).includes(":") ? "[" + host + "]" : String(host);
+      sock.write("CONNECT " + hostText + ":" + targetPort + " HTTP/1.1\r\nHost: " + hostText + ":" + targetPort + "\r\nProxy-Connection: keep-alive\r\n\r\n");
+    });
+  });
+}
 let _arcProxySrv = null;
 let _arcProxyPort = 0;
 let _arcProxyStarting = false;
@@ -153,11 +208,18 @@ function _arcTcpConnect(opts, timeoutMs = 12000) {
   });
 }
 function _arcDial(host, port) {
-  // Prefer the WARP tunnel's IPv6 source; if WARP has no address or the IPv6
-  // source path fails, fall back to a normal dial so a request never dies
-  // just because the tunnel lane is between rotations.
+  // Prefer the WARP egress lane: its local HTTP proxy in WarpProxy/MASQUE mode,
+  // otherwise the tunnel's IPv6 source. Fall back to a normal dial on failure
+  // so a request never dies just because the lane is between rotations.
   return new Promise((resolve, reject) => {
     const direct = () => _arcTcpConnect({ host, port }).then(resolve, reject);
+    const bin = _arcWarpCli();
+    const lane = _arcWarpLaneInfo(bin, false);
+    if (lane.proxy && lane.port > 0) {
+      _arcWarpProxyConnect(lane.port, host, port)
+        .then(resolve, () => { _arcWarpLaneInfo(bin, true); direct(); });
+      return;
+    }
     const v6 = _arcWarpV6(false);
     if (!v6) { direct(); return; }
     _arcDns.lookup(host, { family: 6 }, (err, addr) => {
@@ -379,6 +441,8 @@ function _arcOutput(bin, args, timeout = 10000) {
 // Newer clients only accept the enum spelling "WireGuard"; older ones only
 // accept lowercase "wireguard". Both are tried while disconnected.
 function _arcEnsureWireGuard(bin) {
+  const lane = _arcWarpLaneInfo(bin, true);
+  if (lane.proxy && lane.port > 0) return true;
   _arcRun(bin, "mode warp", 10000);
   const active = (s) => /WARP tunnel protocol:\s*WireGuard/i.test(String(s || ""));
   if (active(_arcOutput(bin, "settings"))) return true;
@@ -391,8 +455,63 @@ function _arcEnsureWireGuard(bin) {
 function _arcSleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
+function _arcProxyGet(proxyPort, host, targetPort, reqPath, timeout) {
+  return new Promise((resolve) => {
+    let sock = null;
+    let settled = false;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (sock) { try { sock.destroy(); } catch {} }
+      resolve(value);
+    };
+    const timer = setTimeout(() => finish(null), timeout);
+    try { sock = _arcNet.connect({ host: "127.0.0.1", port: proxyPort }); } catch { finish(null); return; }
+    let raw = Buffer.alloc(0);
+    sock.on("data", (chunk) => {
+      raw = Buffer.concat([raw, chunk]);
+      if (raw.length > 262144) { finish(null); return; }
+      const sep = raw.indexOf("\r\n\r\n");
+      if (sep < 0) return;
+      const head = raw.slice(0, sep).toString("latin1");
+      let body = raw.slice(sep + 4);
+      if (/^transfer-encoding:\s*chunked/im.test(head)) {
+        const out = [];
+        let off = 0;
+        for (;;) {
+          const lineEnd = body.indexOf("\r\n", off);
+          if (lineEnd < 0) return;
+          const size = parseInt(body.slice(off, lineEnd).toString("latin1").split(";")[0], 16);
+          if (!Number.isFinite(size)) return;
+          if (size === 0) { finish(Buffer.concat(out).toString("utf8")); return; }
+          if (body.length < lineEnd + 2 + size + 2) return;
+          out.push(body.slice(lineEnd + 2, lineEnd + 2 + size));
+          off = lineEnd + 2 + size + 2;
+        }
+      }
+      const cl = /^content-length:\s*(\d+)/im.exec(head);
+      if (cl && body.length < Number(cl[1])) return;
+      finish(body.toString("utf8"));
+    });
+    sock.on("error", () => finish(null));
+    sock.on("timeout", () => finish(null));
+    sock.setTimeout(timeout);
+    sock.on("connect", () => {
+      // WarpProxy accepts absolute-form HTTP GET on port 80 directly; CONNECT
+      // to a plain port is not routed and just stalls until timeout.
+      const hostText = String(host).includes(":") ? "[" + host + "]" : String(host);
+      const target = "http://" + hostText + (targetPort === 80 ? "" : ":" + targetPort) + reqPath;
+      sock.write("GET " + target + " HTTP/1.1\r\nHost: " + hostText + "\r\nUser-Agent: Arcode-Engine\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n");
+    });
+  });
+}
 async function _arcEgressTrace(timeout = 6000) {
-  const urls = ["https://cloudflare.com/cdn-cgi/trace", "https://1.1.1.1/cdn-cgi/trace"];
+  const targets = [
+    { proxy: true, host: "cloudflare.com", port: 443, path: "/cdn-cgi/trace" },
+    { proxy: false, host: "cloudflare.com", port: 443, path: "/cdn-cgi/trace" },
+    { proxy: false, host: "1.1.1.1", port: 443, path: "/cdn-cgi/trace" },
+  ];
   const parse = (txt) => {
     const s = String(txt || "");
     const ipm = s.match(/^ip=(.+)$/m);
@@ -400,21 +519,17 @@ async function _arcEgressTrace(timeout = 6000) {
     const wm = s.match(/^warp=(.+)$/m);
     return { ip: ipm[1].trim(), warp: wm ? wm[1].trim().toLowerCase() : "" };
   };
-  if (typeof fetch === "function") {
-    for (const url of urls) {
-      try {
-        const res = await fetch(url, {
-          signal: AbortSignal.timeout(timeout),
-          headers: { "cache-control": "no-cache" },
-        });
-        const parsed = parse(await res.text());
-        if (parsed) return parsed;
-      } catch {}
-    }
+  const lane = _arcWarpLaneInfo(_arcWarpCli(), false);
+  if (lane.proxy && lane.port > 0) {
+    const txt = await _arcProxyGet(lane.port, "cloudflare.com", 80, "/cdn-cgi/trace", Math.min(timeout, 5000));
+    const parsed = parse(txt);
+    if (parsed && parsed.ip) return parsed;
   }
   let https = null;
   try { https = await import("node:https"); } catch { return { ip: "", warp: "" }; }
-  for (const url of urls) {
+  for (const t of targets) {
+    if (t.proxy) continue;
+    const url = "https://" + t.host + t.path;
     const result = await new Promise((resolve) => {
       const req = https.get(url, { timeout, headers: { "cache-control": "no-cache" } }, (r) => {
         let d = "";
@@ -565,10 +680,10 @@ function _arcDisableExternalGuard() {
   if (process.platform !== "win32") return;
   // The custom bar owns auto-rotation; stop the standalone guard so the two
   // never rotate the tunnel on top of each other.
-  try {
-    _execSync('schtasks /Change /TN "OpencodeUnlimited-Guard" /DISABLE', { stdio: "ignore", timeout: 6000, windowsHide: true });
-    _execSync('schtasks /End /TN "OpencodeUnlimited-Guard"', { stdio: "ignore", timeout: 6000, windowsHide: true });
-  } catch {}
+  for (const t of ["OpencodeUnlimited-Guard", "OpencodeUnlimitedGuard", "OpencodeUnlimitedHop", "OpencodeUnlimitedProxy", "OpencodeUnlimited"]) {
+    try { _execSync('schtasks /Change /TN "' + t + '" /DISABLE', { stdio: "ignore", timeout: 6000, windowsHide: true }); } catch {}
+    try { _execSync('schtasks /End /TN "' + t + '"', { stdio: "ignore", timeout: 6000, windowsHide: true }); } catch {}
+  }
 }
 
 function executeResetLimit() {
@@ -812,26 +927,89 @@ function _arcAutostart() {
   } catch { return false; }
 }
 
-let _arcLegacyRetired = 9;
+let _arcLegacyRetired = 0;
 let _arcFwAsked = false;
+let _arcLegacyPending = null;
+let _arcLegacyCheckedAt = 0;
+const _arcLegacyTasks = ["OpencodeUnlimited-Keeper", "OpencodeUnlimited-Guard", "OpencodeUnlimitedGuard", "OpencodeUnlimitedHop", "OpencodeUnlimitedProxy", "OpencodeUnlimited"];
 
+// A task that cannot be found returns non-zero from schtasks; treat that as
+// already gone. Only a live task whose status is not "Disabled" gets retired.
+function _arcTaskStillEnabled(t) {
+  try {
+    const o = _execSync(`schtasks /Query /TN "${t}" /FO LIST`, { encoding: "utf8", timeout: 6000, windowsHide: true });
+    return !/Status:\s*Disabled/i.test(o);
+  } catch { return false; }
+}
+function _arcLegacyQuery() {
+  const out = [];
+  for (const t of _arcLegacyTasks) { if (_arcTaskStillEnabled(t)) out.push(t); }
+  _arcLegacyPending = out;
+  _arcLegacyCheckedAt = Date.now();
+  return out;
+}
+function _arcLegacyPendingTasks() {
+  const now = Date.now();
+  if (_arcLegacyPending && _arcLegacyPending.length === 0) return _arcLegacyPending;
+  if (_arcLegacyPending !== null && now - _arcLegacyCheckedAt < 60000) return _arcLegacyPending;
+  return _arcLegacyQuery();
+}
+function _arcLegacyMarkerPath() {
+  return T.join(g.getPath("userData"), ".legacy-uac");
+}
+function _arcLegacyPromptAllowed() {
+  if (_arcFwAsked) return false;
+  try {
+    const p = _arcLegacyMarkerPath();
+    if (ae(p)) return false;
+  } catch {}
+  return true;
+}
+function _arcLegacyMarkDone() {
+  try { C(_arcLegacyMarkerPath(), String(Date.now()), "utf8"); } catch {}
+}
+function _arcLegacyWriteHelper(donePath, tasks) {
+  try {
+    const lines = tasks.map((t) => `schtasks /Change /TN "${t}" /DISABLE | Out-Null`).join("\r\n");
+    const script = lines + `\r\nSet-Content -Path "${donePath.replace(/"/g, '""')}" -Value "ok" -Force`;
+    const helperPath = T.join(g.getPath("userData"), "retire-legacy.ps1");
+    C(helperPath, script, "utf8");
+    return helperPath;
+  } catch { return ""; }
+}
 // The machine may still be running the Python stack this build replaces. It
 // rewrites service.json back to its own port, which quietly steals the lane.
-// Retire it: tasks first, then any process it left behind.
+// Retire it: tasks first (asks for one admin consent when the tasks were
+// registered elevated), then any process it left behind.
 function _arcRetireLegacy() {
   if (process.platform !== "win32") return false;
-  try {
-    for (const t of ["OpencodeUnlimited-Keeper", "OpencodeUnlimited-Guard"]) {
-      try { _execSync(`schtasks /Change /TN "${t}" /DISABLE`, { stdio: "ignore", timeout: 8000, windowsHide: true }); } catch {}
-      try { _execSync(`schtasks /End /TN "${t}"`, { stdio: "ignore", timeout: 8000, windowsHide: true }); } catch {}
+  const before = _arcLegacyQuery();
+  if (!before.length) { _arcLegacyMarkDone(); return true; }
+  for (const t of before) {
+    try { _execSync(`schtasks /Change /TN "${t}" /DISABLE`, { stdio: "ignore", timeout: 6000, windowsHide: true }); } catch {}
+  }
+  const after = _arcLegacyQuery();
+  if (!after.length) { _arcLegacyMarkDone(); }
+  else if (_arcLegacyPromptAllowed()) {
+    _arcFwAsked = true;
+    const donePath = T.join(g.getPath("userData"), "retire-legacy.done");
+    const helper = _arcLegacyWriteHelper(donePath, after);
+    if (helper) {
+      _arcLegacyPending = after;
+      _arcLegacyCheckedAt = Date.now() + 5400000;
+      try {
+        _execSync(`powershell -NoProfile -ExecutionPolicy Bypass -Command "Start-Process powershell -Verb RunAs -WindowStyle Hidden -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','${helper}'"`, { stdio: "ignore", timeout: 15000, windowsHide: true });
+      } catch {}
     }
-  } catch {}
+  } else if (ae(T.join(g.getPath("userData"), "retire-legacy.done"))) {
+    _arcLegacyMarkDone();
+  }
   try {
-    const ps = "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'opencode-unlimited|oc-rotator' } | ForEach-Object { try { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue } catch {} }";
+    const ps = "Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -like '*ProgramData\\opencode-unlimited*' } | ForEach-Object { try { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue } catch {} }";
     _execSync(`powershell -NoProfile -ExecutionPolicy Bypass -Command "${ps}"`, { stdio: "ignore", timeout: 20000, windowsHide: true });
-    _arcLegacyRetired++;
-    return true;
-  } catch { return false; }
+  } catch {}
+  _arcLegacyRetired++;
+  return after.length === 0;
 }
 
 function _arcRebindProxy() {
@@ -847,13 +1025,25 @@ function _arcRebindProxy() {
 // config in sync. Runs on a slow timer; never throws.
 async function _arcKeeperTick() {
   try {
-    if (_arcLegacyRetired < 3) _arcRetireLegacy();
-    const v6 = _arcWarpV6(true);
-    if (!v6) {
-      const bin = _arcWarpCli();
-      if (bin) { _arcRun(bin, "mode warp", 10000); _execSync(`"${bin}" --accept-tos connect`, { stdio: "ignore", timeout: 15000, windowsHide: true }); }
+    if (_arcLegacyPendingTasks().length) _arcRetireLegacy();
+    const bin = _arcWarpCli();
+    const lane = _arcWarpLaneInfo(bin, true);
+    let v6 = "";
+    if (lane.proxy && lane.port > 0) {
+      if (bin) {
+        const stt = _arcOutput(bin, "status", 8000);
+        if (!/Connected/i.test(stt) || /Disconnected/i.test(stt)) _arcRun(bin, "connect", 15000);
+      }
+    } else {
+      v6 = _arcWarpV6(true);
+      if (!v6 && bin) {
+        _arcWarpLaneInfo(bin, true);
+        _arcRun(bin, "mode warp", 10000);
+        _execSync(`"${bin}" --accept-tos connect`, { stdio: "ignore", timeout: 15000, windowsHide: true });
+        v6 = _arcWarpV6(true);
+      }
     }
-    // Keep the loopback listener bound even while WARP has no IPv6 lane; the
+    // Keep the loopback listener bound even while WARP has no lane; the
     // CONNECT dial falls back to a direct dial, so the advertised proxy URL
     // is always reachable and no dead port is left in the environment.
     if (!_arcProxyLive()) _arcStartEgressProxy();
@@ -934,7 +1124,7 @@ async function _arcGuardTick() {
 
 function _arcInstallAll() {
   setTimeout(() => {
-    try { /* retired */       } catch {}
+    try { _arcRetireLegacy(); } catch {}
     try { _arcServiceJson(); } catch {}
     try { _arcFirewall(); } catch {}
     try { _arcAutostart(); } catch {}
@@ -1034,12 +1224,12 @@ export function arcBoot() {
     // WARP client, autostart key, firewall or user data.
     return;
   }
-  // The reset engine owns WARP in full-tunnel mode; never leave the client in
-  // proxy mode left over from another build before the IPv6 lane starts.
+  // Respect the installed WARP lane: WarpProxy/MASQUE is serviced through the
+  // local proxy port, full tunnel through the WARP IPv6 source.
   try {
     const bin = _arcWarpCli();
     if (bin) {
-      _arcRun(bin, "mode warp", 10000);
+      _arcWarpLaneInfo(bin, true);
       _arcEnsureWireGuard(bin);
       _arcRun(bin, "connect", 15000);
     }

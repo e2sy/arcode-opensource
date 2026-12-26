@@ -73,6 +73,9 @@
   `;
   document.head.appendChild(style);
 
+  function mount() {
+    if (document.getElementById("ui-bar")) return;
+
   const toast = document.createElement("div");
   toast.id = "ui-toast";
   document.body.appendChild(toast);
@@ -322,4 +325,11 @@
   render();
   if (hasIPC && window.electron.setAuto) window.electron.setAuto(autoRotate).catch(() => {});
   console.log("[toolbar] ready");
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", mount, { once: true });
+  } else {
+    mount();
+  }
 })();
