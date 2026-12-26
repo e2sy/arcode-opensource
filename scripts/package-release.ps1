@@ -9,7 +9,8 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Root = ''
+    [string]$Root = '',
+    [string]$InstallerExe = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -23,7 +24,10 @@ $release = Join-Path $Root 'release'
 $launcher = Join-Path $app 'arcode.exe'
 if (-not (Test-Path $launcher)) { throw "runtime missing: $launcher" }
 
-$version = (Get-Content (Join-Path $app 'VERSION') -Raw).Trim()
+$versionFile = Join-Path $app 'VERSION'
+if (-not (Test-Path -LiteralPath $versionFile)) { throw "version file missing: $versionFile" }
+$version = (Get-Content -LiteralPath $versionFile -Raw).Trim()
+if ([string]::IsNullOrWhiteSpace($version)) { throw "version file is empty: $versionFile" }
 New-Item -ItemType Directory -Force -Path $release | Out-Null
 
 # Signing is opt-in. Set ARCODE_SIGN_THUMBPRINT (store cert) or
@@ -71,24 +75,46 @@ try {
     Pop-Location
 }
 
-if ($signing) {
-    $releaseExes = Get-ChildItem -LiteralPath $release -File -Filter '*.exe' | Sort-Object Name
-    foreach ($exe in $releaseExes) {
-        Write-Host ("Signing release exe: " + $exe.Name)
-        Invoke-SignOne -Target $exe.FullName
+$produced = [System.Collections.Generic.List[System.IO.FileInfo]]::new()
+$produced.Add((Get-Item -LiteralPath $zip))
+
+if (-not [string]::IsNullOrWhiteSpace($InstallerExe)) {
+    if (-not (Test-Path -LiteralPath $InstallerExe)) { throw "installer artifact missing: $InstallerExe" }
+    $installerItem = Get-Item -LiteralPath $InstallerExe
+    if ($signing) {
+        Write-Host ("Signing release exe: " + $installerItem.Name)
+        Invoke-SignOne -Target $installerItem.FullName
+    }
+    $produced.Add($installerItem)
+}
+
+# Merge instead of overwrite: a Windows and a Linux run can both feed the file.
+$sumsPath = Join-Path $release 'SHA256SUMS.txt'
+$producedNames = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+foreach ($f in $produced) { [void]$producedNames.Add($f.Name) }
+
+$merged = [System.Collections.Generic.List[string]]::new()
+if (Test-Path -LiteralPath $sumsPath) {
+    foreach ($rawLine in (Get-Content -LiteralPath $sumsPath)) {
+        $line = $rawLine.TrimEnd("`r")
+        if ([string]::IsNullOrWhiteSpace($line)) { continue }
+        $sep = $line.LastIndexOf('  ')
+        $existingName = if ($sep -ge 0) { $line.Substring($sep + 2) } else { '' }
+        if ($existingName -and $producedNames.Contains($existingName)) { continue }
+        $merged.Add($line)
     }
 }
 
-$files = Get-ChildItem -LiteralPath $release -File |
-    Where-Object { $_.Extension -eq '.zip' -or $_.Extension -eq '.exe' } |
-    Sort-Object Name
-
-$lines = @()
-foreach ($f in $files) {
+foreach ($f in ($produced | Sort-Object Name)) {
     $hash = (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-    $lines += ("{0}  {1}" -f $hash, $f.Name)
+    $merged.Add(("{0}  {1}" -f $hash, $f.Name))
     Write-Host ("  {0}  {1} ({2:N1} MB)" -f $hash, $f.Name, ($f.Length / 1MB))
 }
-Set-Content -LiteralPath (Join-Path $release 'SHA256SUMS.txt') -Value $lines -Encoding ASCII
+
+$sorted = $merged | Sort-Object {
+    $sep = $_.LastIndexOf('  ')
+    if ($sep -ge 0) { $_.Substring($sep + 2) } else { $_ }
+}
+[System.IO.File]::WriteAllText($sumsPath, (($sorted -join "`n") + "`n"), [System.Text.Encoding]::ASCII)
 
 Write-Host ("ARCHIVE: " + $zip)

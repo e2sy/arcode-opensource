@@ -100,6 +100,17 @@ if (!url) {
   }
 }
 
+let enginePid = null
+try {
+  const lock = JSON.parse(await fsp.readFile(path.join(path.dirname(stateFile), 'bridge.json'), 'utf8'))
+  if (Number.isInteger(lock?.enginePid) && lock.enginePid > 0) enginePid = lock.enginePid
+} catch {}
+
+const isAlive = (pid) => {
+  if (!Number.isInteger(pid) || pid <= 0) return false
+  try { process.kill(pid, 0); return true } catch { return false }
+}
+
 try { child.kill('SIGTERM') } catch {}
 await new Promise((resolve) => setTimeout(resolve, 600))
 try { child.kill('SIGKILL') } catch {}
@@ -112,7 +123,15 @@ if (url) {
   } catch {
     open = false
   }
-  check('engine reaped after bridge exit', !open)
+  let engineDead = true
+  if (enginePid) {
+    engineDead = false
+    for (let i = 0; i < 30; i += 1) {
+      if (!isAlive(enginePid)) { engineDead = true; break }
+      await new Promise((resolve) => setTimeout(resolve, 100))
+    }
+  }
+  check('engine reaped after bridge exit', !open && engineDead, enginePid ? `enginePid=${enginePid} dead=${engineDead}` : 'port closed')
 }
 await fsp.rm(root, { recursive: true, force: true }).catch(() => undefined)
 

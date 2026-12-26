@@ -37,6 +37,14 @@ done
 
 die() { printf 'package-release-linux: %s\n' "$*" >&2; exit 1; }
 
+deb_stage=
+cleanup() {
+    if [ -n "${deb_stage:-}" ] && [ -d "$deb_stage" ]; then
+        rm -rf -- "$deb_stage"
+    fi
+}
+trap cleanup EXIT
+
 [ -x "$app/arcode" ] || die "launcher missing: $app/arcode (run scripts/build-linux.sh)"
 [ -f "$app/desktop-pkg/package.json" ] || die "app tree missing: $app/desktop-pkg"
 
@@ -61,9 +69,8 @@ artifacts=("$tarball")
 # --- .deb --------------------------------------------------------------------
 if [ "$want_deb" -eq 1 ]; then
     command -v dpkg-deb >/dev/null 2>&1 || die 'dpkg-deb not found (install dpkg-dev)'
-    stage=${TMPDIR:-/tmp}/arcode-deb-stage
-    rm -rf -- "$stage"
-    root=$stage/arcode
+    deb_stage=$(mktemp -d "${TMPDIR:-/tmp}/arcode-deb-stage.XXXXXX")
+    root=$deb_stage/arcode
     mkdir -p -- "$root/DEBIAN" "$root/opt/arcode" "$root/usr/bin" \
                  "$root/usr/share/applications" "$root/usr/share/metainfo" \
                  "$root/usr/share/icons/hicolor/32x32/apps" \
@@ -100,6 +107,7 @@ Section: devel
 Priority: optional
 Architecture: $deb_arch
 Installed-Size: $installed_size
+Depends: libgtk-3-0 | libgtk-3-0t64, libnss3, libasound2 | libasound2t64, libgbm1, libdrm2, libxss1, libxtst6, libatspi2.0-0 | libatspi2.0-0t64, libnotify4
 Maintainer: e2sy <noreply@github.com>
 Homepage: https://github.com/e2sy/arcode-opensource
 Description: Open-source desktop workspace for code and AI sessions
@@ -108,11 +116,21 @@ Description: Open-source desktop workspace for code and AI sessions
  no license gate, no activation step and no trial timer.
 EOF
 
+    cat > "$root/DEBIAN/postinst" <<'EOF'
+#!/bin/sh
+set -e
+if [ -f /opt/arcode/electron/chrome-sandbox ]; then
+    chown root:root /opt/arcode/electron/chrome-sandbox
+    chmod 4755 /opt/arcode/electron/chrome-sandbox
+fi
+EOF
+
     deb=$release/$base.deb
     rm -f -- "$deb"
     # WSL/NTFS mounts expose directories as 0777; dpkg-deb requires 0755-0775.
     chmod 0755 -- "$root/DEBIAN"
     chmod 0644 -- "$root/DEBIAN/control"
+    chmod 0755 -- "$root/DEBIAN/postinst"
     dpkg-deb --root-owner-group --build "$root" "$deb" >/dev/null
     printf '  %s\n' "$(du -h -- "$deb" | cut -f1)"
     artifacts+=("$deb")
@@ -131,11 +149,15 @@ if [ "$want_appimage" -eq 1 ]; then
     stage=$repo/build/linux/appimage
     rm -rf -- "$stage"
     root=$stage/Arcode.AppDir
-    mkdir -p -- "$root/usr/bin" "$root/usr/share/applications" \
+    mkdir -p -- "$root/usr/bin/arcode-app" "$root/usr/share/applications" \
                  "$root/usr/share/icons/hicolor/256x256/apps"
     cp -a -- "$app/." "$root/usr/bin/arcode-app/"
     ln -s ../bin/arcode-app/arcode "$root/usr/bin/arcode"
-    ln -s arcode-app/desktop-pkg/resources/icons/128x128@2x.png "$root/arcode.png"
+    icon_src=$root/usr/bin/arcode-app/desktop-pkg/resources/icons/128x128@2x.png
+    if [ -f "$icon_src" ]; then
+        install -m 644 -- "$icon_src" "$root/arcode.png"
+        install -m 644 -- "$icon_src" "$root/usr/share/icons/hicolor/256x256/apps/ai.arcode.desktop.png"
+    fi
     install -m 644 -- installer/linux/ai.arcode.desktop "$root/ai.arcode.desktop"
     install -m 644 -- installer/linux/ai.arcode.desktop \
         "$root/usr/share/applications/ai.arcode.desktop"
@@ -150,8 +172,13 @@ EOF
 
     appimage=$release/$base.AppImage
     rm -f -- "$appimage"
-    ARCH=$arch "$tool" --no-appstream "$root" "$appimage" >/dev/null 2>&1 || \
-        ARCH=$arch "$tool" "$root" "$appimage" >/dev/null
+    appimage_arch=$arch
+    case $appimage_arch in
+        x64) appimage_arch=x86_64 ;;
+        arm64) appimage_arch=aarch64 ;;
+    esac
+    ARCH=$appimage_arch "$tool" --no-appstream "$root" "$appimage" >/dev/null 2>&1 || \
+        ARCH=$appimage_arch "$tool" "$root" "$appimage" >/dev/null
     chmod 755 -- "$appimage"
     printf '  %s\n' "$(du -h -- "$appimage" | cut -f1)"
     artifacts+=("$appimage")

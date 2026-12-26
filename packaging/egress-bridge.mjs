@@ -28,12 +28,12 @@ import http from 'node:http'
 import https from 'node:https'
 import net from 'node:net'
 import tls from 'node:tls'
+import zlib from 'node:zlib'
 import fs from 'node:fs'
 import fsp from 'node:fs/promises'
 import path from 'node:path'
 import os from 'node:os'
 import crypto from 'node:crypto'
-import zlib from 'node:zlib'
 import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 
@@ -142,8 +142,12 @@ function normalizeUsageConfig(raw) {
   }
 }
 
+function defaultStateFile() {
+  return path.join(process.env.XDG_STATE_HOME || path.join(os.homedir(), '.local', 'state'), 'opencode', 'service.json')
+}
+
 function usageLedgerPath(serviceFile) {
-  return path.join(path.dirname(serviceFile ?? path.join(os.homedir(), '.local', 'state', 'opencode', 'service.json')), USAGE_LEDGER_ENTRY)
+  return path.join(path.dirname(serviceFile ?? defaultStateFile()), USAGE_LEDGER_ENTRY)
 }
 
 function usageDayKey(now, resetHour) {
@@ -506,39 +510,61 @@ function repoRoot() {
 }
 
 function configPath(serviceFile) {
-  return path.join(path.dirname(serviceFile ?? path.join(os.homedir(), '.local', 'state', 'opencode', 'service.json')), 'arcode-egress.json')
+  return path.join(path.dirname(serviceFile ?? defaultStateFile()), 'arcode-egress.json')
 }
 
 function firstExisting(candidates) {
   return candidates.find((p) => p && fs.existsSync(p)) ?? null
 }
 
+function isExecutableFile(candidate) {
+  try {
+    if (!fs.statSync(candidate).isFile()) return false
+    if (!IS_WIN) fs.accessSync(candidate, fs.constants.X_OK)
+    return true
+  } catch {
+    return false
+  }
+}
+
 function pathLookup(names) {
   const dirs = (process.env.PATH ?? '').split(path.delimiter).filter(Boolean)
   for (const name of names) {
     if (path.isAbsolute(name)) {
-      if (fs.existsSync(name)) return name
+      if (isExecutableFile(name)) return name
       continue
     }
     for (const dir of dirs) {
       const candidate = path.join(dir, name)
-      if (fs.existsSync(candidate)) return candidate
+      if (isExecutableFile(candidate)) return candidate
     }
   }
   return null
 }
 
+export function buildWinCmdLine(command, args) {
+  const inner = [command, ...args].map((token) => `"${String(token).replace(/"/g, '""')}"`).join(' ')
+  return `"${inner}"`
+}
+
+function spawnCommand(command, args, options = {}) {
+  if (IS_WIN && /\.(cmd|bat)$/i.test(command)) {
+    return spawn(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', buildWinCmdLine(command, args)], {
+      ...options,
+      shell: false,
+      windowsVerbatimArguments: true,
+    })
+  }
+  return spawn(command, args, { ...options, shell: false })
+}
+
 function run(command, args, opts = {}) {
   return new Promise((resolve) => {
     const timeout = opts.timeout ?? REQUEST_TIMEOUT_MS
-    // Windows .cmd/.bat wrappers (custom warp-cli/tor launchers) need cmd.exe;
-    // Node rejects them with EINVAL when spawned directly.
-    const isBatch = IS_WIN && /\.(cmd|bat)$/i.test(command)
     let child
     try {
-      child = spawn(isBatch ? `"${command}"` : command, args, {
+      child = spawnCommand(command, args, {
         windowsHide: true,
-        shell: isBatch,
         stdio: ['ignore', 'pipe', 'pipe'],
         env: { ...process.env, ...(opts.env ?? {}) },
       })
@@ -602,15 +628,31 @@ function warpCliPath() {
   return firstExisting([process.env.ARCODE_WARP_CLI, process.env.WARP_CLI, ...candidates]) ?? pathLookup([`warp-cli${EXE}`, 'warp-cli'])
 }
 
-function torPaths(root) {
+let activeTorSocksPort = null
+let activeTorControlPort = null
+
+function validPort(value) {
+  if (value === null || value === undefined || value === '') return null
+  const n = Number(value)
+  return Number.isInteger(n) && n >= 1 && n <= 65535 ? n : null
+}
+
+export function torPaths(root, config = null) {
   const home = IS_WIN
     ? path.join(process.env.LOCALAPPDATA ?? os.tmpdir(), 'arcode-rotate', 'tor')
-    : path.join(process.env.XDG_STATE_HOME ?? path.join(os.homedir(), '.local', 'state'), 'arcode-rotate', 'tor')
+    : path.join(process.env.XDG_STATE_HOME || path.join(os.homedir(), '.local', 'state'), 'arcode-rotate', 'tor')
   const bundled = firstExisting([
     path.join(root, 'app', 'deps', 'tor', `tor${EXE}`),
     path.join(root, 'deps', 'tor', `tor${EXE}`),
     path.join(root, '..', 'deps', 'tor', `tor${EXE}`),
   ])
+  const configuredSocks = validPort(config?.torSocksPort)
+  const configuredControl = validPort(config?.torControlPort)
+  const socksPort = configuredSocks ?? 9050
+  const defaultControl = configuredSocks
+    ? (configuredSocks < 65535 ? configuredSocks + 1 : configuredSocks - 1)
+    : (socksPort === 9051 ? 9052 : 9051)
+  const controlPort = configuredControl ?? defaultControl
   return {
     home,
     exe: bundled ?? pathLookup([`tor${EXE}`, 'tor']) ?? path.join(root, 'app', 'deps', 'tor', `tor${EXE}`),
@@ -621,8 +663,8 @@ function torPaths(root) {
     log: path.join(home, 'tor.log'),
     outLog: path.join(home, 'tor.out.log'),
     errLog: path.join(home, 'tor.err.log'),
-    socksPort: 9050,
-    controlPort: 9051,
+    socksPort,
+    controlPort,
   }
 }
 
@@ -686,7 +728,7 @@ function capabilities(root) {
   }
 }
 
-async function refreshCapabilities(caps, root) {
+async function refreshCapabilities(caps, root, config = null) {
   const exe = warpCliPath()
   caps.warpInstalled = !!exe
   if (exe) {
@@ -700,10 +742,20 @@ async function refreshCapabilities(caps, root) {
     caps.warpProxyOpen = false
     caps.warpStatusText = 'Not installed'
   }
-  const tor = torPaths(root)
+  const tor = torPaths(root, config)
   caps.torBundled = fs.existsSync(tor.exe)
-  caps.torPortOpen = await portOpen(tor.socksPort)
-  caps.activeTorPort = tor.socksPort
+  const configuredSocks = validPort(config?.torSocksPort)
+  let torPort = tor.socksPort
+  let torOpen = await portOpen(torPort)
+  if (activeTorSocksPort && (!configuredSocks || activeTorSocksPort === configuredSocks || !torOpen)) {
+    const activeOpen = await portOpen(activeTorSocksPort)
+    if (activeOpen) {
+      torPort = activeTorSocksPort
+      torOpen = true
+    }
+  }
+  caps.torPortOpen = torOpen
+  caps.activeTorPort = torOpen ? torPort : (activeTorSocksPort && !configuredSocks ? activeTorSocksPort : tor.socksPort)
   caps.wireguardBundled = fs.existsSync(wireproxyPath(root))
   caps.sshInstalled = !!pathLookup([`ssh${EXE}`, 'ssh'])
   caps.curlBundled = fs.existsSync(curlBinary(root))
@@ -741,22 +793,252 @@ function readTail(file, max = 400) {
   }
 }
 
-async function freePort(from) {
-  for (let port = from; port < from + 200; port += 1) {
+function stopChild(child, signal = 'SIGTERM', processGroup = false) {
+  if (!child || !child.pid || child.exitCode !== null || child.signalCode !== null) return
+  try {
+    if (IS_WIN) {
+      spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' }).unref()
+    } else if (processGroup) {
+      try { process.kill(-child.pid, signal) } catch { child.kill(signal) }
+    } else {
+      child.kill(signal)
+    }
+  } catch {}
+}
+
+function stopChildAndWait(child, timeoutMs = 2000, processGroup = false) {
+  if (!child || !child.pid || child.exitCode !== null || child.signalCode !== null) {
+    return Promise.resolve()
+  }
+  return new Promise((resolve) => {
+    let settled = false
+    let graceTimer = null
+    const finish = () => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      if (graceTimer) clearTimeout(graceTimer)
+      resolve()
+    }
+    child.once('close', finish)
+    child.once('exit', finish)
+    stopChild(child, 'SIGTERM', processGroup)
+    const timer = setTimeout(() => {
+      if (!IS_WIN && child.exitCode === null && child.signalCode === null) {
+        stopChild(child, 'SIGKILL', processGroup)
+      }
+      graceTimer = setTimeout(finish, 250)
+      graceTimer.unref?.()
+    }, timeoutMs)
+    timer.unref?.()
+  })
+}
+
+async function freePort(from, exclude = new Set()) {
+  const start = Math.max(1024, Math.min(65535, from))
+  const limit = Math.min(65536, start + 200)
+  for (let port = start; port < limit; port += 1) {
+    if (exclude.has(port)) continue
     if (!(await portOpen(port))) return port
   }
   throw new Error(`no free loopback port near ${from}`)
 }
 
-async function ensureTor(root) {
-  const tor = torPaths(root)
+export function torrcPathValue(filePath) {
+  return '"' + String(filePath).replace(/\\/g, '/').replace(/"/g, '\\"') + '"'
+}
+
+export function buildTorrc(tor) {
+  const lines = [
+    `SocksPort 127.0.0.1:${tor.socksPort}`,
+    `ControlPort 127.0.0.1:${tor.controlPort}`,
+    'CookieAuthentication 1',
+    `DataDirectory ${torrcPathValue(tor.data)}`,
+    `Log notice file ${torrcPathValue(tor.log)}`,
+  ]
+  if (tor.geoip && fs.existsSync(tor.geoip)) {
+    let stat = null
+    try { stat = fs.statSync(tor.geoip) } catch {}
+    if (stat?.isDirectory()) {
+      const v4 = path.join(tor.geoip, 'geoip')
+      const v6 = path.join(tor.geoip, 'geoip6')
+      if (fs.existsSync(v4)) lines.push(`GeoIPFile ${torrcPathValue(v4)}`)
+      if (fs.existsSync(v6)) lines.push(`GeoIPv6File ${torrcPathValue(v6)}`)
+    } else if (stat?.isFile()) {
+      lines.push(`GeoIPFile ${torrcPathValue(tor.geoip)}`)
+      const v6 = path.join(path.dirname(tor.geoip), 'geoip6')
+      if (fs.existsSync(v6)) lines.push(`GeoIPv6File ${torrcPathValue(v6)}`)
+    }
+  }
+  return lines.join('\n') + '\n'
+}
+
+export async function readTorCookieHex(cookiePath, timeoutMs = 3000) {
+  if (!cookiePath) return null
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    try {
+      const buf = await fsp.readFile(cookiePath)
+      if (buf.length === 32) return buf.toString('hex')
+    } catch {}
+    if (Date.now() >= deadline) return null
+    await new Promise((r) => setTimeout(r, 150))
+  }
+}
+
+export function parseProtocolInfoCookieFile(reply) {
+  const match = /COOKIEFILE="((?:\\.|[^"\\])*)"/.exec(String(reply ?? ''))
+  if (!match) return null
+  return match[1].replace(/\\(["\\])/g, '$1')
+}
+
+export async function sendTorControlNewnym(controlPort, cookiePath, opts = {}) {
+  const timeoutMs = opts.timeoutMs ?? 5000
+  const cookieWaitMs = opts.cookieWaitMs ?? 3000
+  const discoverCookie = opts.discoverCookie !== false
+  let cookieHex = await readTorCookieHex(cookiePath, cookieWaitMs)
+
+  return new Promise((resolve, reject) => {
+    const socket = net.connect({ host: '127.0.0.1', port: controlPort })
+    let buffer = ''
+    let settled = false
+    let pending = null
+    let inPlusBlock = false
+    let collected = []
+
+    const finish = (err, value) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      if (pending) {
+        const p = pending
+        pending = null
+        if (err) p.reject(err)
+      }
+      socket.destroy()
+      if (err) reject(err)
+      else resolve(value)
+    }
+
+    const timer = setTimeout(() => finish(new Error('Tor control port timed out')), timeoutMs)
+
+    const processLines = () => {
+      while (pending) {
+        const nl = buffer.indexOf('\n')
+        if (nl < 0) return
+        const rawLine = buffer.slice(0, nl).replace(/\r$/, '')
+        buffer = buffer.slice(nl + 1)
+        if (inPlusBlock) {
+          collected.push(rawLine)
+          if (rawLine === '.') inPlusBlock = false
+          continue
+        }
+        collected.push(rawLine)
+        const m = /^(\d{3})([ +-])(.*)$/.exec(rawLine)
+        if (!m) continue
+        if (m[2] === '+') {
+          inPlusBlock = true
+          continue
+        }
+        if (m[2] === ' ') {
+          const reply = { code: Number(m[1]), finalLine: rawLine, text: collected.join('\n') }
+          collected = []
+          const p = pending
+          pending = null
+          p.resolve(reply)
+        }
+      }
+    }
+
+    const sendCommand = (cmd) => new Promise((resCmd, rejCmd) => {
+      if (settled) {
+        rejCmd(new Error('Tor control connection closed'))
+        return
+      }
+      pending = { resolve: resCmd, reject: rejCmd }
+      socket.write(`${cmd}\r\n`)
+      processLines()
+    })
+
+    socket.on('data', (chunk) => {
+      buffer += chunk.toString('utf8')
+      processLines()
+    })
+    socket.once('error', (err) => finish(err))
+    socket.once('end', () => finish(new Error('Tor control port closed connection unexpectedly')))
+    socket.once('close', () => finish(new Error('Tor control port closed connection unexpectedly')))
+
+    socket.once('connect', async () => {
+      try {
+        let authCmd = null
+        if (cookieHex) {
+          authCmd = `AUTHENTICATE ${cookieHex}`
+        } else if (discoverCookie) {
+          const info = await sendCommand('PROTOCOLINFO 1')
+          if (info.code === 250) {
+            const discovered = parseProtocolInfoCookieFile(info.text)
+            if (discovered) {
+              cookieHex = await readTorCookieHex(discovered, 1000)
+              if (cookieHex) authCmd = `AUTHENTICATE ${cookieHex}`
+            }
+            if (!authCmd && /\bMETHODS=[^\r\n]*\bNULL\b/.test(info.text)) {
+              authCmd = 'AUTHENTICATE ""'
+            }
+          }
+        }
+        if (!authCmd) {
+          try { socket.write('QUIT\r\n') } catch {}
+          finish(new Error(`Tor control auth cookie not found or invalid length (looked for ${cookiePath})`))
+          return
+        }
+        const authReply = await sendCommand(authCmd)
+        if (authReply.code !== 250) {
+          try { socket.write('QUIT\r\n') } catch {}
+          finish(new Error(`Tor AUTHENTICATE rejected: ${authReply.finalLine}`))
+          return
+        }
+        const newnymReply = await sendCommand('SIGNAL NEWNYM')
+        if (newnymReply.code !== 250) {
+          try { socket.write('QUIT\r\n') } catch {}
+          finish(new Error(`Tor SIGNAL NEWNYM rejected: ${newnymReply.finalLine}`))
+          return
+        }
+        try { socket.write('QUIT\r\n') } catch {}
+        finish(null, true)
+      } catch (err) {
+        finish(err)
+      }
+    })
+  })
+}
+
+async function ensureTor(root, config = null) {
+  const tor = torPaths(root, config)
   if (!fs.existsSync(tor.exe)) throw new Error(`tor not found (looked for ${tor.exe}). Install Tor or restore app/deps/tor.`)
-  if (await portOpen(tor.socksPort) && await portOpen(tor.controlPort)) return { started: false, ...tor }
-  // Another Tor can own the SOCKS port without exposing our control port;
-  // move to a free pair instead of failing to bind.
-  if (await portOpen(tor.socksPort)) {
+  const configuredSocks = validPort(config?.torSocksPort)
+  const configuredControl = validPort(config?.torControlPort)
+  const socksOpen = await portOpen(tor.socksPort)
+  const controlOpen = await portOpen(tor.controlPort)
+  if (socksOpen && controlOpen && tor.socksPort !== tor.controlPort) {
+    activeTorSocksPort = tor.socksPort
+    activeTorControlPort = tor.controlPort
+    return { started: false, ...tor }
+  }
+  // Another process may hold either port (or both were configured identically);
+  // reuse an already-running bridge-started Tor when defaults are in use, or
+  // pick a distinct free pair instead of failing to bind.
+  if (socksOpen || controlOpen || tor.socksPort === tor.controlPort) {
+    if (
+      activeTorSocksPort && activeTorControlPort && activeTorSocksPort !== activeTorControlPort
+      && !configuredSocks && !configuredControl
+      && (await portOpen(activeTorSocksPort)) && (await portOpen(activeTorControlPort))
+    ) {
+      tor.socksPort = activeTorSocksPort
+      tor.controlPort = activeTorControlPort
+      return { started: false, ...tor }
+    }
     tor.socksPort = await freePort(tor.socksPort + 2)
-    tor.controlPort = await freePort(tor.controlPort + 2)
+    tor.controlPort = await freePort(tor.socksPort + 1, new Set([tor.socksPort]))
   }
 
   await fsp.mkdir(tor.data, { recursive: true })
@@ -764,18 +1046,7 @@ async function ensureTor(root) {
   // A crashed Tor leaves data/lock behind and the next start exits with code 1
   // before it bootstraps.
   await fsp.rm(path.join(tor.data, 'lock'), { force: true })
-  const lines = [
-    `SocksPort 127.0.0.1:${tor.socksPort}`,
-    `ControlPort 127.0.0.1:${tor.controlPort}`,
-    'CookieAuthentication 1',
-    `DataDirectory ${tor.data}`,
-    `Log notice file ${tor.log}`,
-  ]
-  if (fs.existsSync(tor.geoip)) {
-    lines.push(`GeoIPFile ${path.join(tor.geoip, 'geoip')}`)
-    lines.push(`GeoIPv6File ${path.join(tor.geoip, 'geoip6')}`)
-  }
-  await fsp.writeFile(tor.rc, lines.join('\n') + '\n', 'utf8')
+  await fsp.writeFile(tor.rc, buildTorrc(tor), 'utf8')
 
   const child = spawn(tor.exe, ['-f', tor.rc], {
     detached: true,
@@ -783,46 +1054,46 @@ async function ensureTor(root) {
     stdio: ['ignore', 'pipe', 'pipe'],
   })
   child.unref()
+  let spawnError = null
   const out = fs.createWriteStream(tor.outLog)
   const err = fs.createWriteStream(tor.errLog)
   child.stdout?.pipe(out)
   child.stderr?.pipe(err)
+  child.once('error', (e) => { spawnError = e })
   child.once('close', () => { out.end(); err.end() })
 
   const deadline = Date.now() + 60000
-  while (Date.now() < deadline) {
-    if (child.exitCode !== null) {
-      const tail = readTail(tor.errLog) || readTail(tor.outLog) || readTail(tor.log)
-      throw new Error(`tor exited during bootstrap (code ${child.exitCode})${tail ? `: ${tail}` : ''}`)
+  try {
+    while (Date.now() < deadline) {
+      if (spawnError) {
+        throw new Error(`failed to spawn tor: ${spawnError.message}`)
+      }
+      if (child.exitCode !== null) {
+        const tail = readTail(tor.errLog) || readTail(tor.outLog) || readTail(tor.log)
+        throw new Error(`tor exited during bootstrap (code ${child.exitCode})${tail ? `: ${tail}` : ''}`)
+      }
+      if (await portOpen(tor.socksPort) && await portOpen(tor.controlPort)) {
+        activeTorSocksPort = tor.socksPort
+        activeTorControlPort = tor.controlPort
+        return { started: true, ...tor }
+      }
+      await new Promise((r) => setTimeout(r, 250))
     }
-    if (await portOpen(tor.socksPort) && await portOpen(tor.controlPort)) {
-      return { started: true, ...tor }
-    }
-    await new Promise((r) => setTimeout(r, 250))
+    throw new Error('Tor did not open its SOCKS and control ports within 60s. See ' + tor.errLog)
+  } catch (e) {
+    stopChild(child, 'SIGTERM', true)
+    throw e
   }
-  throw new Error('Tor did not open its SOCKS and control ports within 60s. See ' + tor.errLog)
 }
 
-async function rotateTor(root) {
-  const tor = await ensureTor(root)
+async function rotateTor(root, config = null) {
+  const tor = await ensureTor(root, config)
   const curl = curlBinary(root)
   if (tor.started) {
     const first = await trace(tor.socksPort, curl)
-    if (first.ok) return { ok: true, trace: first, note: 'Tor circuit started' }
+    if (first.ok) return { ok: true, trace: first, socksPort: tor.socksPort, note: 'Tor circuit started' }
   }
-  const response = await new Promise((resolve, reject) => {
-    const socket = net.connect({ host: '127.0.0.1', port: tor.controlPort })
-    let buffer = ''
-    const timer = setTimeout(() => { socket.destroy(); reject(new Error('Tor control port timed out')) }, 5000)
-    socket.once('connect', () => socket.write('AUTHENTICATE ""\r\nSIGNAL NEWNYM\r\nQUIT\r\n'))
-    socket.on('data', (chunk) => { buffer += chunk.toString('utf8') })
-    socket.once('close', () => {
-      clearTimeout(timer)
-      if (/250[- ]OK/.test(buffer)) resolve(true)
-      else reject(new Error('Tor SIGNAL NEWNYM rejected: ' + buffer.trim().slice(0, 160)))
-    })
-    socket.once('error', (err) => { clearTimeout(timer); reject(err) })
-  })
+  const response = await sendTorControlNewnym(tor.controlPort, tor.cookie, { discoverCookie: !tor.started })
   if (!response) throw new Error('Tor SIGNAL NEWNYM failed')
   await new Promise((r) => setTimeout(r, 1200))
   const after = await trace(tor.socksPort, curl)
@@ -830,27 +1101,37 @@ async function rotateTor(root) {
   return { ok: true, trace: after, socksPort: tor.socksPort }
 }
 
-function parseWireguardConf(text) {
+export function parseWireguardConf(text) {
   const sections = {}
-  let current = ''
-  for (const line of text.split(/\r?\n/)) {
+  let currentEntries = null
+  for (const line of String(text ?? '').split(/\r?\n/)) {
     const trimmed = line.trim()
     if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith(';')) continue
     const header = /^\[([^\]]+)\]$/.exec(trimmed)
-    if (header) { current = header[1]; sections[current] = sections[current] ?? []; continue }
+    if (header) {
+      const name = header[1].trim().toLowerCase()
+      sections[name] = sections[name] ?? []
+      currentEntries = []
+      sections[name].push(currentEntries)
+      continue
+    }
     const eq = trimmed.indexOf('=')
-    if (eq > 0 && current) sections[current].push([trimmed.slice(0, eq).trim(), trimmed.slice(eq + 1).trim()])
+    if (eq > 0 && currentEntries) {
+      currentEntries.push([trimmed.slice(0, eq).trim(), trimmed.slice(eq + 1).trim()])
+    }
   }
   return sections
 }
 
-function wireproxyConfig(profileText, listenPort) {
+export function wireproxyConfig(profileText, listenPort) {
   const parsed = parseWireguardConf(profileText)
-  if (!parsed.Interface || !parsed.Peer) throw new Error('Invalid WireGuard .conf: missing [Interface] or [Peer]')
-  const find = (arr, key) => arr.find(([k]) => k.toLowerCase() === key)?.[1]
-  const privateKey = find(parsed.Interface, 'PrivateKey')
-  const address = find(parsed.Interface, 'Address')
-  const dns = find(parsed.Interface, 'DNS')
+  const iface = parsed.interface?.[0]
+  const peers = parsed.peer
+  if (!iface || !peers?.length) throw new Error('Invalid WireGuard .conf: missing [Interface] or [Peer]')
+  const find = (arr, key) => arr.find(([k]) => k.toLowerCase() === key.toLowerCase())?.[1]
+  const privateKey = find(iface, 'PrivateKey')
+  const address = find(iface, 'Address')
+  const dns = find(iface, 'DNS')
   if (!privateKey) throw new Error('Invalid WireGuard .conf: missing PrivateKey')
   const lines = [
     `[Interface]`,
@@ -859,12 +1140,12 @@ function wireproxyConfig(profileText, listenPort) {
     ...(dns ? [`DNS = ${dns}`] : []),
     '',
   ]
-  for (const peer of parsed.Peer) {
+  for (const peer of peers) {
     const block = []
     for (const [k, v] of peer) block.push(`${k} = ${v}`)
     lines.push('[Peer]', ...block, '')
   }
-  lines.push(`[Socks5]`, `BindAddress = 127.0.0.1:${listenPort}`, `Username = `, `Password = `)
+  lines.push(`[Socks5]`, `BindAddress = 127.0.0.1:${listenPort}`)
   return lines.join('\n')
 }
 
@@ -873,55 +1154,93 @@ let activeWireproxyPort = null
 async function rotateWireguard(config, root, startPort = 9080) {
   const exe = wireproxyPath(root)
   if (!fs.existsSync(exe)) throw new Error(`wireproxy not found (looked for ${exe}). Restore app/deps/wireproxy or add wireproxy to PATH.`)
-  const enabled = (config.wireguardProfiles ?? []).filter((p) => p.enabled !== false && p.conf)
+  const enabled = (config.wireguardProfiles ?? []).filter((p) => p.enabled !== false && (p.configText || p.conf))
   if (enabled.length === 0) throw new Error('No WireGuard .conf profiles configured')
   const curl = curlBinary(root)
   const nextIndex = ((config.activeWireguardIndex ?? -1) + 1) % enabled.length
   const profile = enabled[nextIndex]
   const proxyPort = startPort + (nextIndex % 20)
   const runtimeDir = path.join(os.tmpdir(), 'arcode-egress-wg')
-  await fsp.mkdir(runtimeDir, { recursive: true })
+  await fsp.mkdir(runtimeDir, { recursive: true, mode: 0o700 })
+  await fsp.chmod(runtimeDir, 0o700).catch(() => {})
   const confFile = path.join(runtimeDir, `wg-${nextIndex}.conf`)
-  await fsp.writeFile(confFile, wireproxyConfig(profile.conf, proxyPort), 'utf8')
+  await fsp.writeFile(confFile, wireproxyConfig(profile.configText || profile.conf, proxyPort), { encoding: 'utf8', mode: 0o600 })
+  await fsp.chmod(confFile, 0o600).catch(() => {})
 
-  if (wireproxyChild && !wireproxyChild.killed) {
-    try { wireproxyChild.kill('SIGTERM') } catch {}
+  if (wireproxyChild) {
+    await stopChildAndWait(wireproxyChild, 2000, true)
     wireproxyChild = null
+    activeWireproxyPort = null
   }
-  const child = spawn(exe, ['-c', confFile], { detached: true, windowsHide: true, stdio: 'ignore' })
+  const child = spawn(exe, ['-c', confFile], { detached: true, windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] })
   child.unref()
+  let stderrTail = ''
+  let spawnError = null
+  child.stderr?.on('data', (chunk) => { stderrTail = (stderrTail + chunk.toString('utf8')).slice(-2048) })
+  child.stderr?.unref?.()
+  child.once('error', (err) => { spawnError = err })
   wireproxyChild = child
   const deadline = Date.now() + 8000
   let verified = null
-  while (Date.now() < deadline) {
-    if (await portOpen(proxyPort)) {
-      verified = await trace(proxyPort, curl)
-      if (verified.ok) break
+  try {
+    while (Date.now() < deadline) {
+      if (spawnError) throw new Error(`failed to spawn wireproxy: ${spawnError.message}`)
+      if (child.exitCode !== null) {
+        const detail = stderrTail.trim().split(/\r?\n/).slice(-3).join(' | ')
+        throw new Error(`wireproxy exited (code ${child.exitCode})${detail ? `: ${detail}` : ''}`)
+      }
+      if (await portOpen(proxyPort)) {
+        verified = await trace(proxyPort, curl)
+        if (verified.ok) break
+      }
+      await new Promise((r) => setTimeout(r, 300))
     }
-    await new Promise((r) => setTimeout(r, 300))
+    if (!verified?.ok) {
+      const detail = stderrTail.trim().split(/\r?\n/).slice(-3).join(' | ')
+      throw new Error('WireGuard tunnel did not pass traffic: ' + (verified?.error ?? (detail || 'SOCKS port closed')))
+    }
+  } catch (err) {
+    child.stderr?.destroy()
+    await stopChildAndWait(child, 1000, true)
+    if (wireproxyChild === child) wireproxyChild = null
+    activeWireproxyPort = null
+    throw err
   }
-  if (!verified?.ok) throw new Error('WireGuard tunnel did not pass traffic: ' + (verified?.error ?? 'SOCKS port closed'))
+  child.stderr?.destroy()
   config.activeWireguardIndex = nextIndex
   activeWireproxyPort = proxyPort
-  return { ok: true, trace: verified, socksPort: proxyPort, profile: profile.name ?? profile.id }
+  return { ok: true, trace: verified, socksPort: proxyPort, profile: profile.label ?? profile.name ?? profile.id }
 }
 
-function proxyTrace(proxy, curl, viaWarp) {
+export function buildProxyTraceArgs(proxy, viaWarp = false) {
+  if (viaWarp) {
+    throw new Error('Chaining an external proxy through WARP is not supported by curl; disable chainProxiesViaWarp')
+  }
   const url = typeof proxy === 'string' ? proxy : proxy.url
   const parsed = new URL(url)
   const host = parsed.hostname
-  const port = Number(parsed.port || (parsed.protocol === 'https:' ? 443 : 1080))
+  const defaultPort = parsed.protocol === 'http:' ? 80 : parsed.protocol === 'https:' ? 443 : 1080
+  const port = Number(parsed.port || defaultPort)
   const args = ['-sS', '--max-time', String(TRACE_TIMEOUT_MS / 1000)]
-  if (viaWarp) args.push('--socks5-hostname', `127.0.0.1:${warpProxyPort()}`)
   if (parsed.protocol === 'socks5:' || parsed.protocol === 'socks5h:') {
     args.push('--socks5-hostname', `${host}:${port}`)
   } else {
     args.push('--proxy', `${parsed.protocol}//${host}:${port}`)
   }
   if (parsed.username || parsed.password) {
-    args.push('--proxy-userpwd', `${decodeURIComponent(parsed.username)}:${decodeURIComponent(parsed.password)}`)
+    args.push('--proxy-user', `${decodeURIComponent(parsed.username)}:${decodeURIComponent(parsed.password)}`)
   }
   args.push(traceUrl())
+  return args
+}
+
+function proxyTrace(proxy, curl, viaWarp) {
+  let args
+  try {
+    args = buildProxyTraceArgs(proxy, viaWarp)
+  } catch (err) {
+    return Promise.resolve({ ok: false, error: err.message ?? String(err) })
+  }
   return run(curl, args, { timeout: TRACE_TIMEOUT_MS + 2000 }).then((result) => {
     if (!result.ok) return { ok: false, error: result.stderr || 'proxy trace failed' }
     const map = {}
@@ -981,28 +1300,51 @@ async function rotateSsh(config, root) {
   const index = ((config.activeSshIndex ?? -1) + 1) % tunnels.length
   const tunnel = tunnels[index]
   const port = 1080 + (index % 20)
-  const args = ['-N', '-D', `127.0.0.1:${port}`, '-C', '-o', 'ServerAliveInterval=30', '-o', 'ExitOnForwardFailure=yes']
+  const args = ['-N', '-D', `127.0.0.1:${port}`, '-C', '-o', 'BatchMode=yes', '-o', 'ServerAliveInterval=30', '-o', 'ExitOnForwardFailure=yes']
   if (tunnel.identityFile) args.push('-i', tunnel.identityFile)
   if (tunnel.port) args.push('-p', String(tunnel.port))
   args.push(`${tunnel.username ? tunnel.username + '@' : ''}${tunnel.host}`)
-  if (sshChild && !sshChild.killed) {
-    try { sshChild.kill('SIGTERM') } catch {}
+  if (sshChild) {
+    await stopChildAndWait(sshChild, 2000, true)
     sshChild = null
+    activeSshPort = null
   }
-  const child = spawn(ssh, args, { detached: true, windowsHide: true, stdio: 'ignore' })
+  const child = spawn(ssh, args, { detached: true, windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] })
   child.unref()
+  let stderrTail = ''
+  let spawnError = null
+  child.stderr?.on('data', (chunk) => { stderrTail = (stderrTail + chunk.toString('utf8')).slice(-2048) })
+  child.stderr?.unref?.()
+  child.once('error', (err) => { spawnError = err })
   sshChild = child
   const curl = curlBinary(root)
   const deadline = Date.now() + 10000
   let verified = null
-  while (Date.now() < deadline) {
-    if (await portOpen(port)) {
-      verified = await trace(port, curl)
-      if (verified.ok) break
+  try {
+    while (Date.now() < deadline) {
+      if (spawnError) throw new Error(`failed to spawn ssh: ${spawnError.message}`)
+      if (child.exitCode !== null) {
+        const detail = stderrTail.trim().split(/\r?\n/).slice(-3).join(' | ')
+        throw new Error(`ssh exited (code ${child.exitCode})${detail ? `: ${detail}` : ''}`)
+      }
+      if (await portOpen(port)) {
+        verified = await trace(port, curl)
+        if (verified.ok) break
+      }
+      await new Promise((r) => setTimeout(r, 300))
     }
-    await new Promise((r) => setTimeout(r, 300))
+    if (!verified?.ok) {
+      const detail = stderrTail.trim().split(/\r?\n/).slice(-3).join(' | ')
+      throw new Error('SSH dynamic tunnel did not pass traffic: ' + (verified?.error ?? (detail || 'port closed')))
+    }
+  } catch (err) {
+    child.stderr?.destroy()
+    await stopChildAndWait(child, 1000, true)
+    if (sshChild === child) sshChild = null
+    activeSshPort = null
+    throw err
   }
-  if (!verified?.ok) throw new Error('SSH dynamic tunnel did not pass traffic: ' + (verified?.error ?? 'port closed'))
+  child.stderr?.destroy()
   config.activeSshIndex = index
   activeSshPort = port
   return { ok: true, trace: verified, socksPort: port, host: tunnel.host }
@@ -1011,7 +1353,7 @@ async function rotateSsh(config, root) {
 async function rotateMethod(method, config, state, caps, root) {
   switch (method) {
     case 'cloudflare-warp': throw new Error('WARP rotation is handled by the Arcode reset engine')
-    case 'tor': return rotateTor(root)
+    case 'tor': return rotateTor(root, config)
     case 'wireguard': return rotateWireguard(config, root)
     case 'proxy-pool': return rotateProxyPool(config, root)
     case 'cloudflare-worker': return rotateWorker(config, root)
@@ -1032,7 +1374,7 @@ function recordRotation(state, config, result, method, fromIp) {
     toIp: result.trace?.ip ?? null,
     colo: result.trace?.colo ?? '',
     country: result.trace?.country ?? '',
-    detail: result.note ?? (result.viaWarp ? `WARP → ${method}` : undefined) ?? 'Rotated via ' + method,
+    detail: result.note ?? (result.viaWarp ? `WARP â†’ ${method}` : undefined) ?? 'Rotated via ' + method,
     ok: true,
   }
   state.history = [entry, ...(state.history ?? [])].slice(0, MAX_HISTORY)
@@ -1056,9 +1398,21 @@ function recordRotation(state, config, result, method, fromIp) {
   return entry
 }
 
-function ensureBridgeRoutes(req) {
-  const url = new URL(req.url, 'http://127.0.0.1')
-  const pathname = url.pathname
+export function parseRequestUrl(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl.startsWith('/') || rawUrl.startsWith('//') || rawUrl.startsWith('/\\')) {
+    return null
+  }
+  try {
+    const parsed = new URL(rawUrl, 'http://127.0.0.1')
+    if (parsed.origin !== 'http://127.0.0.1') return null
+    return parsed
+  } catch {
+    return null
+  }
+}
+
+function ensureBridgeRoutes(parsedUrl) {
+  const pathname = parsedUrl.pathname
   if (/^\/_(arcodeapp|olliecode)\/(?:egress|usage)(?:\/|$)/.test(pathname)) {
     return pathname.replace(/^\/_(?:arcodeapp|olliecode)(?=\/(?:egress|usage))/, '')
   }
@@ -1066,6 +1420,37 @@ function ensureBridgeRoutes(req) {
     return pathname
   }
   return null
+}
+
+const MAX_BRIDGE_BODY = 1024 * 1024
+
+function readCappedBody(req, maxBytes, onBody, onTooLarge) {
+  const chunks = []
+  let size = 0
+  let overflow = false
+  let finished = false
+  req.on('data', (chunk) => {
+    size += chunk.length
+    if (size > maxBytes) {
+      overflow = true
+      return
+    }
+    chunks.push(chunk)
+  })
+  req.on('error', () => {
+    if (finished) return
+    finished = true
+    onTooLarge(new Error('request stream error'))
+  })
+  req.on('end', () => {
+    if (finished) return
+    finished = true
+    if (overflow) {
+      onTooLarge()
+      return
+    }
+    onBody(chunks.length ? Buffer.concat(chunks) : null)
+  })
 }
 
 // Prompt routes that consume model quota. Only POST counts; GET/HEAD reads of
@@ -1199,23 +1584,78 @@ function activeEgressProxyUrl(config, caps) {
   return pickProxyPool()
 }
 
-function connectViaSocks5(proxyUrl, targetHost, targetPort) {
+const PROXY_HANDSHAKE_TIMEOUT_MS = 10000
+const MAX_PROXY_HEADER_BYTES = 64 * 1024
+
+export function stripIpv6Brackets(hostname) {
+  const s = String(hostname ?? '')
+  return s.startsWith('[') && s.endsWith(']') ? s.slice(1, -1) : s
+}
+
+export function formatUrlHost(host) {
+  const bare = stripIpv6Brackets(host)
+  return net.isIPv6(bare) ? `[${bare}]` : bare
+}
+
+export function connectViaSocks5(proxyUrl, targetHost, targetPort) {
   return new Promise((resolve, reject) => {
-    const proxy = new URL(proxyUrl)
-    const socket = net.connect(Number(proxy.port || 1080), proxy.hostname)
+    let proxy
+    try {
+      proxy = new URL(proxyUrl)
+    } catch (err) {
+      reject(err)
+      return
+    }
+    const proxyHost = stripIpv6Brackets(proxy.hostname)
+    const proxyPort = Number(proxy.port || 1080)
+    const bareTarget = stripIpv6Brackets(targetHost)
+    const hostBuf = Buffer.from(bareTarget, 'utf8')
+    if (hostBuf.length === 0 || hostBuf.length > 255) {
+      reject(new Error('SOCKS5 target hostname length must be 1..255 bytes'))
+      return
+    }
+    if (!Number.isInteger(targetPort) || targetPort < 1 || targetPort > 65535) {
+      reject(new Error(`SOCKS5 invalid target port: ${targetPort}`))
+      return
+    }
+    const hasAuth = Boolean(proxy.username || proxy.password)
+    const userBuf = hasAuth ? Buffer.from(decodeURIComponent(proxy.username), 'utf8') : null
+    const passBuf = hasAuth ? Buffer.from(decodeURIComponent(proxy.password), 'utf8') : null
+    if (hasAuth && (userBuf.length > 255 || passBuf.length > 255)) {
+      reject(new Error('SOCKS5 username/password length exceeds 255 bytes'))
+      return
+    }
+
+    const socket = net.connect(proxyPort, proxyHost)
+    let settled = false
+    const onTimeout = () => fail(new Error('SOCKS5 handshake timed out'))
+    const onClose = () => fail(new Error('SOCKS5 proxy closed connection during handshake'))
+    const cleanup = () => {
+      socket.off('data', onData)
+      socket.off('error', fail)
+      socket.off('end', onClose)
+      socket.off('close', onClose)
+      socket.off('timeout', onTimeout)
+      socket.setTimeout(0)
+    }
     const fail = (err) => {
+      if (settled) return
+      settled = true
+      cleanup()
       socket.destroy()
       reject(err)
     }
+    socket.setTimeout(PROXY_HANDSHAKE_TIMEOUT_MS)
+    socket.once('timeout', onTimeout)
     socket.once('error', fail)
-    const hasAuth = Boolean(proxy.username || proxy.password)
+    socket.once('end', onClose)
+    socket.once('close', onClose)
     socket.once('connect', () => {
       socket.write(hasAuth ? Buffer.from([0x05, 0x02, 0x00, 0x02]) : Buffer.from([0x05, 0x01, 0x00]))
     })
     let stage = 'greeting'
     let buf = Buffer.alloc(0)
     const sendConnect = () => {
-      const hostBuf = Buffer.from(targetHost, 'utf8')
       const req = Buffer.alloc(7 + hostBuf.length)
       req[0] = 0x05
       req[1] = 0x01
@@ -1227,25 +1667,23 @@ function connectViaSocks5(proxyUrl, targetHost, targetPort) {
       stage = 'connect'
       socket.write(req)
     }
-    const onData = (chunk) => {
+    function onData(chunk) {
       buf = Buffer.concat([buf, chunk])
       if (stage === 'greeting') {
         if (buf.length < 2) return
         const [ver, method] = buf
         buf = buf.subarray(2)
-        if (ver !== 0x05 || method === 0xff) {
+        if (ver !== 0x05 || method === 0xff || (method !== 0x00 && !(method === 0x02 && hasAuth))) {
           fail(new Error('SOCKS5 handshake rejected'))
           return
         }
         if (method === 0x02) {
-          const u = Buffer.from(decodeURIComponent(proxy.username), 'utf8')
-          const p = Buffer.from(decodeURIComponent(proxy.password), 'utf8')
-          const authBuf = Buffer.alloc(3 + u.length + p.length)
+          const authBuf = Buffer.alloc(3 + userBuf.length + passBuf.length)
           authBuf[0] = 0x01
-          authBuf[1] = u.length
-          u.copy(authBuf, 2)
-          authBuf[2 + u.length] = p.length
-          p.copy(authBuf, 3 + u.length)
+          authBuf[1] = userBuf.length
+          userBuf.copy(authBuf, 2)
+          authBuf[2 + userBuf.length] = passBuf.length
+          passBuf.copy(authBuf, 3 + userBuf.length)
           stage = 'auth'
           socket.write(authBuf)
         } else {
@@ -1281,8 +1719,8 @@ function connectViaSocks5(proxyUrl, targetHost, targetPort) {
           fail(new Error(`SOCKS5 connect failed with code ${rep}`))
           return
         }
-        socket.off('data', onData)
-        socket.off('error', fail)
+        settled = true
+        cleanup()
         const leftover = buf.subarray(needed)
         if (leftover.length) socket.unshift(leftover)
         resolve(socket)
@@ -1292,23 +1730,49 @@ function connectViaSocks5(proxyUrl, targetHost, targetPort) {
   })
 }
 
-function connectViaHttpProxy(proxyUrl, targetHost, targetPort) {
+export function connectViaHttpProxy(proxyUrl, targetHost, targetPort) {
   return new Promise((resolve, reject) => {
-    const proxy = new URL(proxyUrl)
+    let proxy
+    try {
+      proxy = new URL(proxyUrl)
+    } catch (err) {
+      reject(err)
+      return
+    }
     const isHttpsProxy = proxy.protocol === 'https:'
+    const proxyHost = stripIpv6Brackets(proxy.hostname)
     const port = Number(proxy.port || (isHttpsProxy ? 443 : 8080))
+    const authority = `${formatUrlHost(targetHost)}:${targetPort}`
     const socket = isHttpsProxy
-      ? tls.connect({ host: proxy.hostname, port, servername: proxy.hostname })
-      : net.connect(port, proxy.hostname)
+      ? tls.connect({ host: proxyHost, port, ...(net.isIP(proxyHost) ? {} : { servername: proxyHost }) })
+      : net.connect(port, proxyHost)
+    let settled = false
+    const onTimeout = () => fail(new Error('HTTP proxy handshake timed out'))
+    const onClose = () => fail(new Error('HTTP proxy closed connection during handshake'))
+    const cleanup = () => {
+      socket.off('data', onData)
+      socket.off('error', fail)
+      socket.off('end', onClose)
+      socket.off('close', onClose)
+      socket.off('timeout', onTimeout)
+      socket.setTimeout(0)
+    }
     const fail = (err) => {
+      if (settled) return
+      settled = true
+      cleanup()
       socket.destroy()
       reject(err)
     }
+    socket.setTimeout(PROXY_HANDSHAKE_TIMEOUT_MS)
+    socket.once('timeout', onTimeout)
     socket.once('error', fail)
+    socket.once('end', onClose)
+    socket.once('close', onClose)
     socket.once(isHttpsProxy ? 'secureConnect' : 'connect', () => {
       const lines = [
-        `CONNECT ${targetHost}:${targetPort} HTTP/1.1`,
-        `Host: ${targetHost}:${targetPort}`,
+        `CONNECT ${authority} HTTP/1.1`,
+        `Host: ${authority}`,
       ]
       if (proxy.username || proxy.password) {
         const creds = Buffer.from(`${decodeURIComponent(proxy.username)}:${decodeURIComponent(proxy.password)}`, 'utf8').toString('base64')
@@ -1318,18 +1782,21 @@ function connectViaHttpProxy(proxyUrl, targetHost, targetPort) {
       socket.write(lines.join('\r\n'))
     })
     let buf = Buffer.alloc(0)
-    const onData = (chunk) => {
+    function onData(chunk) {
       buf = Buffer.concat([buf, chunk])
       const endIdx = buf.indexOf('\r\n\r\n')
-      if (endIdx === -1) return
+      if (endIdx === -1) {
+        if (buf.length > MAX_PROXY_HEADER_BYTES) fail(new Error('HTTP proxy response headers too large'))
+        return
+      }
       const head = buf.subarray(0, endIdx).toString('latin1')
       const statusMatch = /^HTTP\/1\.[01]\s+(\d{3})/.exec(head)
       if (!statusMatch || Number(statusMatch[1]) !== 200) {
         fail(new Error(`HTTP proxy CONNECT failed: ${head.split('\r\n')[0]}`))
         return
       }
-      socket.off('data', onData)
-      socket.off('error', fail)
+      settled = true
+      cleanup()
       const leftover = buf.subarray(endIdx + 4)
       if (leftover.length) socket.unshift(leftover)
       resolve(socket)
@@ -1338,19 +1805,25 @@ function connectViaHttpProxy(proxyUrl, targetHost, targetPort) {
   })
 }
 
-function makeProxiedConnection(proxyUrl, target) {
+export function makeProxiedConnection(proxyUrl, target) {
   const isHttps = target.protocol === 'https:'
   const targetPort = Number(target.port || (isHttps ? 443 : 80))
+  const bareHost = stripIpv6Brackets(target.hostname)
   const isSocks = /^socks5h?:/i.test(proxyUrl)
   return (_options, callback) => {
     const connector = isSocks
-      ? connectViaSocks5(proxyUrl, target.hostname, targetPort)
-      : connectViaHttpProxy(proxyUrl, target.hostname, targetPort)
+      ? connectViaSocks5(proxyUrl, bareHost, targetPort)
+      : connectViaHttpProxy(proxyUrl, bareHost, targetPort)
     connector
       .then((tunnel) => {
         if (isHttps) {
-          const tlsSocket = tls.connect({ socket: tunnel, servername: target.hostname })
-          callback(null, tlsSocket)
+          try {
+            const tlsSocket = tls.connect({ socket: tunnel, ...(net.isIP(bareHost) ? {} : { servername: bareHost }) })
+            callback(null, tlsSocket)
+          } catch (err) {
+            tunnel.destroy()
+            callback(err)
+          }
         } else {
           callback(null, tunnel)
         }
@@ -1361,7 +1834,8 @@ function makeProxiedConnection(proxyUrl, target) {
 
 function joinUpstreamUrl(baseUrl, incomingUrl, stripPrefix = '') {
   const base = new URL(baseUrl)
-  const parsedIncoming = new URL(incomingUrl, 'http://127.0.0.1')
+  const parsedIncoming = parseRequestUrl(incomingUrl)
+  if (!parsedIncoming) throw new Error('Invalid request URL')
   let relPath = parsedIncoming.pathname
   if (stripPrefix && relPath.startsWith(stripPrefix)) {
     relPath = relPath.slice(stripPrefix.length) || '/'
@@ -1374,8 +1848,14 @@ function joinUpstreamUrl(baseUrl, incomingUrl, stripPrefix = '') {
   return target
 }
 
-function proxyToUpstream(req, res, profile, egressProxyUrl, stripPrefix = '', serverKey = '', body = null) {
-  const target = joinUpstreamUrl(profile.upstream, req.url, stripPrefix)
+export function proxyToUpstream(req, res, profile, egressProxyUrl, stripPrefix = '', serverKey = '', body = null) {
+  let target
+  try {
+    target = joinUpstreamUrl(profile.upstream, req.url, stripPrefix)
+  } catch {
+    sendJson(res, 400, { error: 'Invalid request URL' })
+    return
+  }
   const headers = { ...req.headers }
   for (const hop of [
     'host',
@@ -1407,17 +1887,23 @@ function proxyToUpstream(req, res, profile, egressProxyUrl, stripPrefix = '', se
   const client = isHttps ? https : http
   const reqOpts = {
     protocol: target.protocol,
-    hostname: target.hostname,
+    hostname: stripIpv6Brackets(target.hostname),
     port: target.port || (isHttps ? 443 : 80),
     path: target.pathname + target.search,
     method: req.method,
     headers,
   }
   if (egressProxyUrl) {
-    reqOpts.agent = false
-    reqOpts.createConnection = makeProxiedConnection(egressProxyUrl, target)
+    const Agent = isHttps ? https.Agent : http.Agent
+    const agent = new Agent({ keepAlive: false })
+    agent.createConnection = makeProxiedConnection(egressProxyUrl, target)
+    reqOpts.agent = agent
   }
   const forwarded = client.request(reqOpts, (upstream) => {
+    upstream.on('error', (err) => {
+      if (!res.headersSent) sendJson(res, 502, { error: `Upstream stream error: ${err.message}` })
+      else res.destroy(err)
+    })
     const outHeaders = { ...upstream.headers }
     delete outHeaders['transfer-encoding']
     delete outHeaders.connection
@@ -1426,9 +1912,11 @@ function proxyToUpstream(req, res, profile, egressProxyUrl, stripPrefix = '', se
   })
   forwarded.once('error', (err) => {
     if (!res.headersSent) sendJson(res, 502, { error: `Upstream unreachable: ${err.message}` })
-    else res.end()
+    else res.destroy(err)
   })
-  req.once('aborted', () => forwarded.destroy())
+  res.once('close', () => {
+    if (!res.writableEnded) forwarded.destroy()
+  })
   if (body !== null) forwarded.end(body)
   else req.pipe(forwarded)
 }
@@ -2166,8 +2654,30 @@ function translatePromptBody(buffer) {
   return Buffer.from(JSON.stringify(translated), 'utf8')
 }
 
+function decodeBodyForJson(raw, encoding) {
+  const enc = String(encoding ?? '').trim().toLowerCase()
+  if (!enc || enc === 'identity') return raw
+  try {
+    if (enc === 'gzip' || enc === 'x-gzip') return zlib.gunzipSync(raw)
+    if (enc === 'deflate') return zlib.inflateSync(raw)
+    if (enc === 'br') return zlib.brotliDecompressSync(raw)
+  } catch {
+    return null
+  }
+  return null
+}
+
 function proxyToEngine(req, res, upstreamUrl, body, authHeader) {
-  const target = new URL(req.url, upstreamUrl)
+  const parsedReq = parseRequestUrl(req.url)
+  if (!parsedReq) {
+    sendJson(res, 400, { error: 'Invalid request URL' })
+    return
+  }
+  const base = new URL(upstreamUrl)
+  const target = new URL(base.origin)
+  target.pathname = parsedReq.pathname
+  target.search = parsedReq.search
+  const promptTarget = req.method === 'POST' && /^\/api\/session\/[^/]+\/prompt$/.test(target.pathname)
   const headers = { ...req.headers }
   delete headers.host
   delete headers.connection
@@ -2178,7 +2688,13 @@ function proxyToEngine(req, res, upstreamUrl, body, authHeader) {
     delete headers['if-none-match']
     delete headers['if-modified-since']
   }
+  if (promptTarget) headers['accept-encoding'] = 'identity'
   if (authHeader) headers.authorization = authHeader
+  let activeUpstreamReq = null
+  const onClientClose = () => {
+    if (!res.writableEnded && activeUpstreamReq) activeUpstreamReq.destroy()
+  }
+  res.once('close', onClientClose)
   const forwarded = http.request(
     {
       hostname: target.hostname,
@@ -2188,6 +2704,10 @@ function proxyToEngine(req, res, upstreamUrl, body, authHeader) {
       headers,
     },
     (upstream) => {
+      upstream.on('error', (err) => {
+        if (!res.headersSent) sendJson(res, 502, { error: `Engine stream error: ${err.message}` })
+        else res.destroy(err)
+      })
       const sseTarget =
         req.method === 'GET' &&
         /^\/(?:api|global)(?:\/session\/[^/]+)?\/event$/.test(target.pathname) &&
@@ -2196,19 +2716,28 @@ function proxyToEngine(req, res, upstreamUrl, body, authHeader) {
         pipeTranslatedSse(upstream, res)
         return
       }
-      const promptTarget = req.method === 'POST' && /^\/api\/session\/[^/]+\/prompt$/.test(target.pathname)
       if (promptTarget && upstream.statusCode === 400) {
         const chunks = []
         let size = 0
+        let overflow = false
         upstream.on('data', (chunk) => {
           size += chunk.length
-          if (size <= MAX_COMPAT_BYTES) chunks.push(chunk)
+          if (size > MAX_COMPAT_BYTES) {
+            overflow = true
+            return
+          }
+          chunks.push(chunk)
         })
         upstream.on('end', () => {
+          if (overflow) {
+            if (!res.headersSent) sendJson(res, 502, { error: 'Engine error response too large' })
+            return
+          }
           const raw = Buffer.concat(chunks)
+          const decoded = decodeBodyForJson(raw, upstream.headers['content-encoding'])
           let parsed = null
           try {
-            parsed = JSON.parse(raw.toString('utf8'))
+            parsed = JSON.parse((decoded ?? raw).toString('utf8'))
           } catch {}
           const message = String(parsed?.message ?? '')
           const translated = /missing key/i.test(message) && /prompt/i.test(message) ? translatePromptBody(body) : null
@@ -2228,13 +2757,18 @@ function proxyToEngine(req, res, upstreamUrl, body, authHeader) {
               headers: retryHeaders,
             },
             (second) => {
+              second.on('error', (err) => {
+                if (!res.headersSent) sendJson(res, 502, { error: `Engine stream error: ${err.message}` })
+                else res.destroy(err)
+              })
               res.writeHead(second.statusCode ?? 502, second.headers)
               second.pipe(res)
             },
           )
+          activeUpstreamReq = retry
           retry.once('error', (err) => {
             if (!res.headersSent) sendJson(res, 502, { error: `Engine unreachable: ${err.message}` })
-            else res.end()
+            else res.destroy(err)
           })
           retry.write(translated)
           retry.end()
@@ -2247,11 +2781,20 @@ function proxyToEngine(req, res, upstreamUrl, body, authHeader) {
       if (skillTarget && upstream.statusCode === 200 && !isHtmlResponse(upstream)) {
         const chunks = []
         let size = 0
+        let overflow = false
         upstream.on('data', (chunk) => {
           size += chunk.length
-          if (size <= MAX_SKILL_RESPONSE_BYTES) chunks.push(chunk)
+          if (size > MAX_SKILL_RESPONSE_BYTES) {
+            overflow = true
+            return
+          }
+          chunks.push(chunk)
         })
         upstream.on('end', () => {
+          if (overflow) {
+            if (!res.headersSent) sendJson(res, 502, { error: 'Skill response too large' })
+            return
+          }
           const raw = Buffer.concat(chunks)
           let decoded = raw
           let decodedOk = true
@@ -2295,7 +2838,7 @@ function proxyToEngine(req, res, upstreamUrl, body, authHeader) {
           .then((result) => respondCompat(res, result))
           .catch((err) => {
             if (!res.headersSent) sendJson(res, 500, { error: `Route compat failed: ${err.message}` })
-            else res.end()
+            else res.destroy(err)
           })
         return
       }
@@ -2303,12 +2846,33 @@ function proxyToEngine(req, res, upstreamUrl, body, authHeader) {
       upstream.pipe(res)
     },
   )
+  activeUpstreamReq = forwarded
   forwarded.once('error', (err) => {
     if (!res.headersSent) sendJson(res, 502, { error: `Engine unreachable: ${err.message}` })
-    else res.end()
+    else res.destroy(err)
   })
-  if (body && body.length) forwarded.write(body)
-  forwarded.end()
+  if (body !== null && body !== undefined) {
+    if (body.length) forwarded.write(body)
+    forwarded.end()
+  } else {
+    req.pipe(forwarded)
+  }
+}
+
+export function mergeNoProxy(existing) {
+  const required = ['127.0.0.1', 'localhost', '::1']
+  const items = String(existing ?? '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+  const lower = new Set(items.map((s) => s.toLowerCase()))
+  for (const host of required) {
+    if (!lower.has(host)) {
+      items.push(host)
+      lower.add(host)
+    }
+  }
+  return items.join(',')
 }
 
 function startEngine(opts, egressProxyUrl = null) {
@@ -2340,16 +2904,12 @@ function startEngine(opts, egressProxyUrl = null) {
     env.http_proxy = egressProxyUrl
     env.https_proxy = egressProxyUrl
     env.all_proxy = egressProxyUrl
-    env.NO_PROXY = env.NO_PROXY || '127.0.0.1,localhost,::1'
-    env.no_proxy = env.no_proxy || '127.0.0.1,localhost,::1'
+    const noProxy = mergeNoProxy([env.NO_PROXY, env.no_proxy].filter(Boolean).join(','))
+    env.NO_PROXY = noProxy
+    env.no_proxy = noProxy
   }
-  // Windows .cmd/.bat launchers require cmd.exe; Node rejects them with EINVAL
-  // when spawned directly.
-  const isBatch = IS_WIN && /\.(cmd|bat)$/i.test(engine)
-  const command = isBatch ? `"${engine}"` : engine
-  const child = spawn(command, args, {
+  const child = spawnCommand(engine, args, {
     windowsHide: true,
-    shell: isBatch,
     stdio: ['ignore', 'pipe', 'pipe'],
     env,
   })
@@ -2405,14 +2965,58 @@ function isAlive(pid) {
 // and URL; a dead pid is ignored and replaced.
 async function claimBridgeLock(stateFile) {
   const lockFile = path.join(path.dirname(stateFile), BRIDGE_LOCK_ENTRY)
-  try {
-    const saved = JSON.parse(await fsp.readFile(lockFile, 'utf8'))
-    if (saved && isAlive(saved.pid) && saved.pid !== process.pid) {
-      return { reuse: saved, lockFile }
-    }
-  } catch {}
   await fsp.mkdir(path.dirname(lockFile), { recursive: true })
-  return { reuse: null, lockFile }
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    try {
+      const handle = await fsp.open(lockFile, 'wx')
+      try {
+        await handle.writeFile(JSON.stringify({ pid: process.pid, url: null, enginePid: null, startedAt: Date.now() }), 'utf8')
+      } finally {
+        await handle.close()
+      }
+      return { reuse: null, lockFile }
+    } catch (err) {
+      if (err?.code !== 'EEXIST') throw err
+    }
+    let saved = null
+    try {
+      saved = JSON.parse(await fsp.readFile(lockFile, 'utf8'))
+    } catch {
+      try {
+        const st = await fsp.stat(lockFile)
+        if (Date.now() - st.mtimeMs < 1000) {
+          await new Promise((r) => setTimeout(r, 75))
+          saved = JSON.parse(await fsp.readFile(lockFile, 'utf8'))
+        }
+      } catch {}
+    }
+    if (saved && isAlive(saved.pid) && saved.pid !== process.pid) {
+      if (saved.url) return { reuse: saved, lockFile }
+      const deadline = Date.now() + 30000
+      while (Date.now() < deadline && isAlive(saved.pid)) {
+        await new Promise((r) => setTimeout(r, 100))
+        try {
+          const updated = JSON.parse(await fsp.readFile(lockFile, 'utf8'))
+          if (updated?.url && isAlive(updated.pid)) return { reuse: updated, lockFile }
+          saved = updated ?? saved
+        } catch {
+          break
+        }
+      }
+      if (saved?.url && isAlive(saved.pid)) return { reuse: saved, lockFile }
+      if (isAlive(saved.pid)) {
+        throw new Error(`Another bridge (pid ${saved.pid}) holds ${lockFile} but has not started listening`)
+      }
+    }
+    await fsp.rm(lockFile, { force: true }).catch(() => {})
+  }
+  throw new Error(`Failed to claim bridge lock ${lockFile}`)
+}
+
+async function writeBridgeLock(lockFile, payload) {
+  const tmpFile = `${lockFile}.${process.pid}.tmp`
+  await fsp.writeFile(tmpFile, JSON.stringify(payload), 'utf8')
+  await fsp.rename(tmpFile, lockFile)
 }
 
 function releaseBridgeLock(lockFile) {
@@ -2493,19 +3097,26 @@ export async function main(argv = process.argv.slice(2)) {
     await writeNow()
   }
 
-  const caps = await refreshCapabilities(capabilities(root), root)
+  const caps = await refreshCapabilities(capabilities(root), root, config)
   const isUpstreamMode = runtime.activeProfile.mode === 'upstream'
   let proc = null
+  let server = null
   let upstreamUrl = runtime.activeProfile.upstream
   let upstreamAuth = null
-  if (!isUpstreamMode) {
-    const initialProxy = activeEgressProxyUrl(config, caps)
-    proc = startEngine({ ...opts, engine: runtime.activeProfile.engine ?? opts.engine, engineArgs: runtime.activeProfile.engineArgs }, initialProxy)
-    const engineInfo = await waitEngineUrl(proc)
-    upstreamUrl = engineInfo.url
-    upstreamAuth = engineBasicAuth(engineInfo.password)
-  } else if (!upstreamUrl) {
-    throw new Error('Missing --upstream or --engine')
+  try {
+    if (!isUpstreamMode) {
+      const initialProxy = activeEgressProxyUrl(config, caps)
+      proc = startEngine({ ...opts, engine: runtime.activeProfile.engine ?? opts.engine, engineArgs: runtime.activeProfile.engineArgs }, initialProxy)
+      const engineInfo = await waitEngineUrl(proc)
+      upstreamUrl = engineInfo.url
+      upstreamAuth = engineBasicAuth(engineInfo.password)
+    } else if (!upstreamUrl) {
+      throw new Error('Missing --upstream or --engine')
+    }
+  } catch (err) {
+    stopChild(proc?.child)
+    if (lock.lockFile) releaseBridgeLock(lock.lockFile)
+    throw err
   }
   if (caps.warpConnected) {
     const curl = curlBinary(root)
@@ -2525,7 +3136,7 @@ export async function main(argv = process.argv.slice(2)) {
     try {
       switch (route) {
         case '/egress': {
-          await refreshCapabilities(caps, root)
+          await refreshCapabilities(caps, root, config)
           if (req.method === 'POST') {
             Object.assign(config, body.config ?? body)
             await flush()
@@ -2658,7 +3269,7 @@ export async function main(argv = process.argv.slice(2)) {
             ok = false
             output = 'WARP is managed by the Arcode reset engine (Reset limit / Auto-rotate).'
           }
-          await refreshCapabilities(caps, root)
+          await refreshCapabilities(caps, root, config)
           persist()
           sendJson(res, 200, { ok, config, state, capabilities: caps, output, warpMissing: !exe, downloadUrl })
           return
@@ -2767,10 +3378,14 @@ export async function main(argv = process.argv.slice(2)) {
     }
   }
 
-  const server = http.createServer((req, res) => {
-    const parsedReqUrl = new URL(req.url, 'http://127.0.0.1')
+  server = http.createServer((req, res) => {
+    const parsedReqUrl = parseRequestUrl(req.url)
+    if (!parsedReqUrl) {
+      sendJson(res, 400, { error: 'Invalid request URL' })
+      return
+    }
     const pathname = parsedReqUrl.pathname
-    const route = ensureBridgeRoutes(req)
+    const route = ensureBridgeRoutes(parsedReqUrl)
 
     if (req.method === 'OPTIONS' && (route || pathname === '/health')) {
       res.writeHead(204, {
@@ -2810,15 +3425,16 @@ export async function main(argv = process.argv.slice(2)) {
     }
 
     if (route) {
-      const chunks = []
-      let size = 0
-      req.on('data', (chunk) => {
-        size += chunk.length
-        if (size <= 1024 * 1024) chunks.push(chunk)
-      })
-      req.on('end', () => {
-        const bodyBuffer = chunks.length ? Buffer.concat(chunks) : null
-        handleEgress(req, res, route, parseBody(bodyBuffer)).catch((err) => sendJson(res, 500, { error: err.message }))
+      readCappedBody(req, MAX_BRIDGE_BODY, (bodyBuffer) => {
+        handleEgress(req, res, route, parseBody(bodyBuffer)).catch((err) => {
+          if (!res.headersSent) sendJson(res, 500, { error: err.message })
+        })
+      }, (streamErr) => {
+        if (streamErr) {
+          if (!res.headersSent) sendJson(res, 400, { error: streamErr.message })
+          return
+        }
+        sendJson(res, 413, { error: 'request body too large', maxBytes: MAX_BRIDGE_BODY })
       })
       return
     }
@@ -2871,76 +3487,90 @@ export async function main(argv = process.argv.slice(2)) {
       return
     }
 
-    const chunks = []
-    let size = 0
-    req.on('data', (chunk) => {
-      size += chunk.length
-      if (size <= 1024 * 1024) chunks.push(chunk)
-    })
-    req.on('end', () => {
-      const bodyBuffer = chunks.length ? Buffer.concat(chunks) : null
-      if (isPromptDispatch(req.method, pathname)) {
-        const ledger = rollUsageDay()
-        const info = promptUsageInfo(pathname, bodyBuffer)
-        const gate = usageStatus(config, ledger, info.session, info.tokens)
-        if (gate.blocked) {
-          recordUsage(ledger, info, 'blocked')
-          persistUsage()
-          sendJson(res, 429, {
-            error: 'usage limit reached',
-            code: 'usage_limit',
-            limit: gate.limit,
-            session: info.session,
-            usage: usageSummary(config, ledger),
-          })
-          return
-        }
-        recordUsage(ledger, info, 'allowed')
+    if (!isPromptDispatch(req.method, pathname)) {
+      proxyToEngine(req, res, upstreamUrl, null, upstreamAuth)
+      return
+    }
+
+    readCappedBody(req, MAX_UPSTREAM_BODY, (bodyBuffer) => {
+      const ledger = rollUsageDay()
+      const info = promptUsageInfo(pathname, bodyBuffer)
+      const gate = usageStatus(config, ledger, info.session, info.tokens)
+      if (gate.blocked) {
+        recordUsage(ledger, info, 'blocked')
         persistUsage()
+        sendJson(res, 429, {
+          error: 'usage limit reached',
+          code: 'usage_limit',
+          limit: gate.limit,
+          session: info.session,
+          usage: usageSummary(config, ledger),
+        })
+        return
       }
-      proxyToEngine(req, res, upstreamUrl, bodyBuffer, upstreamAuth)
+      recordUsage(ledger, info, 'allowed')
+      persistUsage()
+      proxyToEngine(req, res, upstreamUrl, bodyBuffer ?? Buffer.alloc(0), upstreamAuth)
+    }, (streamErr) => {
+      if (streamErr) {
+        if (!res.headersSent) sendJson(res, 400, { error: streamErr.message })
+        return
+      }
+      sendJson(res, 413, { error: 'request body too large', code: 'usage_body_limit', maxBytes: MAX_UPSTREAM_BODY })
     })
   })
 
-  server.listen(runtime.port, runtime.host, () => {
-    const { port } = server.address()
-    const displayHost = runtime.host === '0.0.0.0' ? '127.0.0.1' : runtime.host
-    const url = `http://${displayHost}:${port}`
-    if (lock.lockFile) {
-      fsp.writeFile(lock.lockFile, JSON.stringify({ pid: process.pid, url, enginePid: proc?.child?.pid ?? null, startedAt: Date.now() }), 'utf8').catch(() => {})
-    }
-    console.log(`${BRIDGE_MARKER} listening on ${url}`)
+  try {
+    await new Promise((resolve, reject) => {
+      const onError = (err) => {
+        server.off('listening', onListening)
+        reject(err)
+      }
+      const onListening = () => {
+        server.off('error', onError)
+        resolve()
+      }
+      server.once('error', onError)
+      server.once('listening', onListening)
+      server.listen(runtime.port, runtime.host)
+    })
+  } catch (err) {
+    stopChild(proc?.child)
+    stopChild(wireproxyChild, 'SIGTERM', true)
+    stopChild(sshChild, 'SIGTERM', true)
+    if (lock.lockFile) releaseBridgeLock(lock.lockFile)
+    throw err
+  }
+  server.on('error', (err) => {
+    console.error(`[egress-bridge] server error: ${err.message}`)
   })
+
+  const { port } = server.address()
+  const displayHost = runtime.host === '0.0.0.0' ? '127.0.0.1' : formatUrlHost(runtime.host)
+  const url = `http://${displayHost}:${port}`
+  if (lock.lockFile) {
+    await writeBridgeLock(lock.lockFile, { pid: process.pid, url, enginePid: proc?.child?.pid ?? null, startedAt: Date.now() }).catch(() => {})
+  }
+  console.log(`${BRIDGE_MARKER} listening on ${url}`)
 
   let stopping = false
-  const stopChild = (child) => {
-    if (!child || child.killed) return
-    try {
-      if (IS_WIN) {
-        spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' }).unref()
-      } else {
-        child.kill('SIGTERM')
-      }
-    } catch {}
-  }
-  const shutdown = () => {
+  const shutdown = (exitCode = 0) => {
     if (stopping) return
     stopping = true
     server.close()
     stopChild(proc?.child)
-    stopChild(wireproxyChild)
-    stopChild(sshChild)
+    stopChild(wireproxyChild, 'SIGTERM', true)
+    stopChild(sshChild, 'SIGTERM', true)
     usageWriteNow()
     if (lock.lockFile) releaseBridgeLock(lock.lockFile)
-    setTimeout(() => process.exit(0), 300).unref()
+    setTimeout(() => process.exit(exitCode), 300).unref()
   }
-  process.on('SIGTERM', shutdown)
-  process.on('SIGINT', shutdown)
+  process.on('SIGTERM', () => shutdown(0))
+  process.on('SIGINT', () => shutdown(0))
   process.on('exit', () => { if (lock.lockFile) releaseBridgeLock(lock.lockFile) })
-  proc?.child?.once('exit', () => {
-    server.close()
-    if (lock.lockFile) releaseBridgeLock(lock.lockFile)
-    process.exit(0)
+  proc?.child?.once('exit', (code, signal) => {
+    const exitCode = typeof code === 'number' ? code : (signal ? 1 : 0)
+    shutdown(exitCode)
   })
 }
 

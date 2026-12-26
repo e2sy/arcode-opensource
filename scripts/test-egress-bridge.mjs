@@ -11,6 +11,7 @@
 // Usage: node scripts/test-egress-bridge.mjs [--json]
 // Exit codes: 0 pass, 1 failure, 2 usage error.
 
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import fsp from 'node:fs/promises'
 import http from 'node:http'
@@ -19,7 +20,25 @@ import os from 'node:os'
 import path from 'node:path'
 import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
-import { warpStatusConnected, translateStockEvent, ensureStockNativeModelConfig } from '../packaging/egress-bridge.mjs'
+import {
+  buildProxyTraceArgs,
+  buildTorrc,
+  connectViaHttpProxy,
+  connectViaSocks5,
+  formatUrlHost,
+  mergeNoProxy,
+  parseProtocolInfoCookieFile,
+  parseRequestUrl,
+  parseWireguardConf,
+  proxyToUpstream,
+  sendTorControlNewnym,
+  stripIpv6Brackets,
+  torPaths,
+  wireproxyConfig,
+  warpStatusConnected,
+  translateStockEvent,
+  ensureStockNativeModelConfig,
+} from '../packaging/egress-bridge.mjs'
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const BRIDGE = path.join(repo, 'packaging', 'egress-bridge.mjs')
@@ -96,6 +115,7 @@ await check('shim and bridge sources carry their markers', () => {
 
 const stub = path.join(root, 'stub-engine.mjs')
 await fsp.writeFile(stub, [
+  "import crypto from 'node:crypto'",
   "import http from 'node:http'",
   "import zlib from 'node:zlib'",
   "const args = process.argv.slice(2)",
@@ -105,6 +125,13 @@ await fsp.writeFile(stub, [
   "const port = idx === -1 ? 0 : Number(args[idx + 1])",
   "http.createServer((req, res) => {",
   "  if (req.url === '/api/ping') { res.writeHead(200, {'content-type':'text/plain'}); res.end('pong'); return }",
+  "  if (req.url === '/api/echo-size') {",
+  "    const hash = crypto.createHash('sha256')",
+  "    let bytes = 0",
+  "    req.on('data', (chunk) => { bytes += chunk.length; hash.update(chunk) })",
+  "    req.on('end', () => { res.writeHead(200, {'content-type':'application/json'}); res.end(JSON.stringify({ bytes, sha256: hash.digest('hex') })) })",
+  "    return",
+  "  }",
   "  if (req.url.startsWith('/api/skill')) {",
   "    const payload = Buffer.from(JSON.stringify({location:{directory:'/tmp'},data:[{name:'demo-skill',description:'stock engine shape',location:'/builtin/demo-skill.md',content:'body'},{name:'customize-opencode',description:'builtin',location:'',content:'x'}]}), 'utf8')",
   "    const accept = String(req.headers['accept-encoding'] ?? '')",
@@ -547,6 +574,7 @@ await check('upstream mode meters completion calls with the same gate', async ()
     const url = line.replace(/[.,;]+$/, '')
     const api = (suffix, init) => fetch(url + '/_arcodeapp/usage' + suffix, init)
     const post = (body) => ({ method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
+    await fetch(url + '/_arcodeapp/egress/config', post({ activeMethod: 'direct' }))
     await api('/reset', post({}))
     await api('/config', post({ config: { usage: { enabled: true, dailyRequestLimit: 1, perSessionLimit: 0, dailyTokenLimit: 0, resetHour: 0 } } }))
 
@@ -574,17 +602,406 @@ await check('upstream mode meters completion calls with the same gate', async ()
   return 'completion POSTs gated, blocked call never reached upstream'
 })
 
-await check('stopping the bridge reaps the engine', async () => {
+await check('torrc quoting, geoip file vs dir, and configured Tor ports', async () => {
+  const dirRoot = path.join(root, 'tor dir spaces')
+  const fileGeoDir = path.join(dirRoot, 'file-layout')
+  const dirGeoDir = path.join(dirRoot, 'dir-layout')
+  await fsp.mkdir(fileGeoDir, { recursive: true })
+  await fsp.mkdir(path.join(dirGeoDir, 'geoip'), { recursive: true })
+  await fsp.writeFile(path.join(fileGeoDir, 'geoip'), 'v4')
+  await fsp.writeFile(path.join(fileGeoDir, 'geoip6'), 'v6')
+  await fsp.writeFile(path.join(dirGeoDir, 'geoip', 'geoip'), 'v4')
+
+  const fileRc = buildTorrc({
+    socksPort: 9150,
+    controlPort: 9151,
+    data: path.join(dirRoot, 'data dir'),
+    log: path.join(dirRoot, 'tor log.txt'),
+    geoip: path.join(fileGeoDir, 'geoip'),
+  })
+  assert(fileRc.includes('DataDirectory "') && fileRc.includes('/data dir"'), `DataDirectory not quoted: ${fileRc}`)
+  assert(fileRc.includes('Log notice file "') && fileRc.includes('/tor log.txt"'), `Log not quoted: ${fileRc}`)
+  assert(!fileRc.includes('\\'), `Backslash leaked into torrc: ${fileRc}`)
+  assert(fileRc.includes('/file-layout/geoip"'), `GeoIPFile wrong for file layout: ${fileRc}`)
+  assert(fileRc.includes('/file-layout/geoip6"'), `GeoIPv6File missing for file layout: ${fileRc}`)
+
+  const dirRc = buildTorrc({
+    socksPort: 9150,
+    controlPort: 9151,
+    data: path.join(dirRoot, 'data'),
+    log: path.join(dirRoot, 'tor.log'),
+    geoip: path.join(dirGeoDir, 'geoip'),
+  })
+  assert(dirRc.includes('/dir-layout/geoip/geoip"'), `GeoIPFile wrong for dir layout: ${dirRc}`)
+  assert(!dirRc.includes('GeoIPv6File'), `GeoIPv6File emitted when missing: ${dirRc}`)
+
+  const customTor = torPaths(root, { torSocksPort: 9250, torControlPort: 9251 })
+  assert(customTor.socksPort === 9250 && customTor.controlPort === 9251, 'configured Tor ports ignored')
+  const autoControl = torPaths(root, { torSocksPort: 9350 })
+  assert(autoControl.socksPort === 9350 && autoControl.controlPort === 9351, 'derived Tor control port wrong')
+  return 'quoting + file/dir geoip + configured ports'
+})
+
+await check('Tor control-port auth validates AUTHENTICATE and SIGNAL NEWNYM sequentially', async () => {
+  const cookieBytes = crypto.randomBytes(32)
+  const cookieHex = cookieBytes.toString('hex')
+  const cookieFile = path.join(root, 'control_auth_cookie')
+  await fsp.writeFile(cookieFile, cookieBytes)
+
+  const startMockTorControl = async (handler) => {
+    const commands = []
+    const srv = net.createServer((socket) => {
+      let buf = ''
+      socket.on('data', (chunk) => {
+        buf += chunk.toString('utf8')
+        let nl
+        while ((nl = buf.indexOf('\n')) >= 0) {
+          const line = buf.slice(0, nl).replace(/\r$/, '')
+          buf = buf.slice(nl + 1)
+          commands.push(line)
+          handler(line, socket)
+        }
+      })
+      socket.on('error', () => {})
+    })
+    await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve))
+    return { port: srv.address().port, commands, close: () => new Promise((r) => srv.close(r)) }
+  }
+
+  // Happy path
+  const okSrv = await startMockTorControl((line, sock) => {
+    if (line === `AUTHENTICATE ${cookieHex}`) sock.write('250 OK\r\n')
+    else if (line === 'SIGNAL NEWNYM') sock.write('250 OK\r\n')
+    else if (line === 'QUIT') { sock.write('250 closing connection\r\n'); sock.end() }
+    else sock.write('515 Bad command\r\n')
+  })
+  try {
+    const ok = await sendTorControlNewnym(okSrv.port, cookieFile, { cookieWaitMs: 200, discoverCookie: false })
+    assert(ok === true, 'happy path failed')
+    assert(okSrv.commands[0] === `AUTHENTICATE ${cookieHex}`, `unexpected auth cmd: ${okSrv.commands[0]}`)
+    assert(okSrv.commands[1] === 'SIGNAL NEWNYM', `unexpected signal cmd: ${okSrv.commands[1]}`)
+  } finally {
+    await okSrv.close()
+  }
+
+  // AUTHENTICATE 250 + SIGNAL NEWNYM 552 must reject (no global /250[- ]OK/ false-pass)
+  const failNewnymSrv = await startMockTorControl((line, sock) => {
+    if (line === `AUTHENTICATE ${cookieHex}`) sock.write('250 OK\r\n')
+    else if (line === 'SIGNAL NEWNYM') sock.write('552 Unrecognized signal\r\n')
+    else if (line === 'QUIT') { sock.write('250 closing\r\n'); sock.end() }
+  })
+  try {
+    let err = null
+    try {
+      await sendTorControlNewnym(failNewnymSrv.port, cookieFile, { cookieWaitMs: 200, discoverCookie: false })
+    } catch (e) { err = e }
+    assert(err && /NEWNYM rejected: 552/.test(err.message), `expected 552 rejection, got: ${err?.message}`)
+  } finally {
+    await failNewnymSrv.close()
+  }
+
+  // 515 wrong cookie length error
+  const badCookieSrv = await startMockTorControl((line, sock) => {
+    if (line.startsWith('AUTHENTICATE')) sock.write('515 Authentication failed: Wrong length on authentication cookie.\r\n')
+    else if (line === 'QUIT') sock.end()
+  })
+  try {
+    let err = null
+    try {
+      await sendTorControlNewnym(badCookieSrv.port, cookieFile, { cookieWaitMs: 200, discoverCookie: false })
+    } catch (e) { err = e }
+    assert(err && /515 Authentication failed/.test(err.message), `expected 515 rejection, got: ${err?.message}`)
+  } finally {
+    await badCookieSrv.close()
+  }
+
+  // PROTOCOLINFO 1 COOKIEFILE discovery when default cookie path does not exist
+  const protoSrv = await startMockTorControl((line, sock) => {
+    if (line === 'PROTOCOLINFO 1') {
+      const escaped = cookieFile.replace(/\\/g, '\\\\').replace(/"/g, '\\"')
+      sock.write(`250-PROTOCOLINFO 1\r\n250-AUTH METHODS=COOKIE,SAFECOOKIE COOKIEFILE="${escaped}"\r\n250 OK\r\n`)
+    } else if (line === `AUTHENTICATE ${cookieHex}`) sock.write('250 OK\r\n')
+    else if (line === 'SIGNAL NEWNYM') sock.write('250 OK\r\n')
+    else if (line === 'QUIT') { sock.write('250 closing\r\n'); sock.end() }
+  })
+  try {
+    assert(parseProtocolInfoCookieFile('250-AUTH METHODS=COOKIE COOKIEFILE="C:\\\\a b\\\\cookie"') === 'C:\\a b\\cookie', 'COOKIEFILE parse failed')
+    const ok = await sendTorControlNewnym(protoSrv.port, path.join(root, 'missing_cookie'), { cookieWaitMs: 0, discoverCookie: true })
+    assert(ok === true, 'PROTOCOLINFO discovery failed')
+  } finally {
+    await protoSrv.close()
+  }
+  return 'happy + 552 + 515 + PROTOCOLINFO'
+})
+
+await check('wireproxyConfig handles mixed-case keys, multi-[Peer], and omits blank auth', () => {
+  const conf = [
+    '[interface]',
+    'privatekey = abc123=',
+    'address = 10.9.0.2/32',
+    'dns = 1.1.1.1',
+    '[PEER]',
+    'PublicKey = peerOne=',
+    'Endpoint = 198.51.100.1:51820',
+    '[peer]',
+    'publickey = peerTwo=',
+    'allowedips = 0.0.0.0/0',
+  ].join('\n')
+  const parsed = parseWireguardConf(conf)
+  assert(parsed.interface?.length === 1 && parsed.peer?.length === 2, 'multi-[Peer] parse failed')
+  const out = wireproxyConfig(conf, 9085)
+  assert(out.includes('PrivateKey = abc123='), 'PrivateKey missing')
+  assert(out.includes('Address = 10.9.0.2/32'), 'Address missing')
+  assert(out.includes('DNS = 1.1.1.1'), 'DNS missing')
+  assert((out.match(/\[Peer\]/g) ?? []).length === 2, `expected 2 [Peer] blocks:\n${out}`)
+  assert(out.includes('PublicKey = peerOne=') && out.includes('publickey = peerTwo='), 'peer entries lost')
+  assert(out.includes('BindAddress = 127.0.0.1:9085'), 'Socks5 BindAddress missing')
+  assert(!/Username\s*=/.test(out) && !/Password\s*=/.test(out), 'blank Username/Password should be omitted')
+  return 'mixed-case + 2 peers + no blank auth'
+})
+
+await check('buildProxyTraceArgs uses --proxy-user, defaults ports, and rejects viaWarp', () => {
+  const httpArgs = buildProxyTraceArgs('http://u%201:p%3A2@proxy.example.com', false)
+  assert(httpArgs.includes('--proxy-user'), 'missing --proxy-user')
+  assert(!httpArgs.includes('--proxy-userpwd'), 'invalid --proxy-userpwd still present')
+  assert(httpArgs.includes('http://proxy.example.com:80'), `expected default port 80: ${httpArgs.join(' ')}`)
+  assert(httpArgs.includes('u 1:p:2'), `decoded creds missing: ${httpArgs.join(' ')}`)
+
+  const httpsArgs = buildProxyTraceArgs('https://proxy.example.com', false)
+  assert(httpsArgs.includes('https://proxy.example.com:443'), 'expected default port 443')
+
+  const socksArgs = buildProxyTraceArgs('socks5h://proxy.example.com', false)
+  assert(socksArgs.includes('proxy.example.com:1080'), 'expected default port 1080')
+
+  let warpErr = null
+  try { buildProxyTraceArgs('http://proxy.example.com:8080', true) } catch (e) { warpErr = e }
+  assert(warpErr && /not supported/i.test(warpErr.message), 'viaWarp should reject instead of passing conflicting flags')
+  return '--proxy-user + 80/443/1080 + viaWarp guard'
+})
+
+await check('proxyToUpstream routes through local HTTP and SOCKS5 proxies', async () => {
+  const targetSrv = http.createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ ok: true, path: req.url, host: req.headers.host }))
+  })
+  await new Promise((r) => targetSrv.listen(0, '127.0.0.1', r))
+  const targetPort = targetSrv.address().port
+
+  let httpConnects = 0
+  const httpProxySrv = http.createServer()
+  httpProxySrv.on('connect', (req, clientSock) => {
+    httpConnects += 1
+    const [host, portStr] = req.url.split(':')
+    const up = net.connect(Number(portStr), host, () => {
+      clientSock.write('HTTP/1.1 200 Connection Established\r\n\r\n')
+      up.pipe(clientSock)
+      clientSock.pipe(up)
+    })
+    up.on('error', () => clientSock.destroy())
+    clientSock.on('error', () => up.destroy())
+  })
+  await new Promise((r) => httpProxySrv.listen(0, '127.0.0.1', r))
+  const httpProxyPort = httpProxySrv.address().port
+
+  let socksConnects = 0
+  const socksProxySrv = net.createServer((clientSock) => {
+    let stage = 'greet'
+    let buf = Buffer.alloc(0)
+    const onData = (chunk) => {
+      buf = Buffer.concat([buf, chunk])
+      if (stage === 'greet') {
+        if (buf.length < 2 || buf.length < 2 + buf[1]) return
+        const n = buf[1]
+        buf = buf.subarray(2 + n)
+        clientSock.write(Buffer.from([0x05, 0x00]))
+        stage = 'req'
+      }
+      if (stage === 'req') {
+        if (buf.length < 5) return
+        const atyp = buf[3]
+        if (atyp !== 0x03) { clientSock.destroy(); return }
+        const hostLen = buf[4]
+        const need = 7 + hostLen
+        if (buf.length < need) return
+        const host = buf.subarray(5, 5 + hostLen).toString('utf8')
+        const port = buf.readUInt16BE(5 + hostLen)
+        const leftover = buf.subarray(need)
+        clientSock.off('data', onData)
+        socksConnects += 1
+        const up = net.connect(port, host, () => {
+          clientSock.write(Buffer.from([0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]))
+          if (leftover.length) up.write(leftover)
+          up.pipe(clientSock)
+          clientSock.pipe(up)
+        })
+        up.on('error', () => clientSock.destroy())
+        clientSock.on('error', () => up.destroy())
+      }
+    }
+    clientSock.on('data', onData)
+    clientSock.on('error', () => {})
+  })
+  await new Promise((r) => socksProxySrv.listen(0, '127.0.0.1', r))
+  const socksProxyPort = socksProxySrv.address().port
+
+  const viaHttpBridge = http.createServer((req, res) => {
+    proxyToUpstream(req, res, { upstream: `http://127.0.0.1:${targetPort}`, headers: {} }, `http://127.0.0.1:${httpProxyPort}`)
+  })
+  const viaSocksBridge = http.createServer((req, res) => {
+    proxyToUpstream(req, res, { upstream: `http://127.0.0.1:${targetPort}`, headers: {} }, `socks5h://127.0.0.1:${socksProxyPort}`)
+  })
+  const viaHttpsProxyBridge = http.createServer((req, res) => {
+    proxyToUpstream(req, res, { upstream: `https://127.0.0.1:${targetPort}`, headers: {} }, `http://127.0.0.1:${httpProxyPort}`)
+  })
+  await Promise.all([
+    new Promise((r) => viaHttpBridge.listen(0, '127.0.0.1', r)),
+    new Promise((r) => viaSocksBridge.listen(0, '127.0.0.1', r)),
+    new Promise((r) => viaHttpsProxyBridge.listen(0, '127.0.0.1', r)),
+  ])
+
+  try {
+    const r1 = await fetch(`http://127.0.0.1:${viaHttpBridge.address().port}/v1/test`)
+    assert(r1.status === 200 && (await r1.json()).path === '/v1/test', 'HTTP proxy upstream failed')
+    assert(httpConnects === 1, `expected 1 HTTP CONNECT, got ${httpConnects}`)
+
+    const r2 = await fetch(`http://127.0.0.1:${viaSocksBridge.address().port}/v1/socks`)
+    assert(r2.status === 200 && (await r2.json()).path === '/v1/socks', 'SOCKS5 proxy upstream failed')
+    assert(socksConnects === 1, `expected 1 SOCKS5 CONNECT, got ${socksConnects}`)
+
+    // Target speaks plain HTTP so TLS fails after CONNECT, proving HTTPS also went through the proxy.
+    const r3 = await fetch(`http://127.0.0.1:${viaHttpsProxyBridge.address().port}/v1/tls`)
+    assert(r3.status === 502, `expected 502 from non-TLS target over CONNECT, got ${r3.status}`)
+    assert(httpConnects === 2, `HTTPS request bypassed HTTP proxy (connects=${httpConnects})`)
+  } finally {
+    await Promise.all([
+      new Promise((r) => viaHttpBridge.close(r)),
+      new Promise((r) => viaSocksBridge.close(r)),
+      new Promise((r) => viaHttpsProxyBridge.close(r)),
+      new Promise((r) => httpProxySrv.close(r)),
+      new Promise((r) => socksProxySrv.close(r)),
+      new Promise((r) => targetSrv.close(r)),
+    ])
+  }
+  return 'HTTP + SOCKS5 + HTTPS CONNECT proxied'
+})
+
+await check('IPv6 bracket stripping, RFC guards, and EOF handshake rejection', async () => {
+  assert(stripIpv6Brackets('[::1]') === '::1', 'brackets not stripped')
+  assert(formatUrlHost('::1') === '[::1]', 'IPv6 host not bracketed')
+  assert(formatUrlHost('127.0.0.1') === '127.0.0.1', 'IPv4 should stay unbracketed')
+
+  // RFC 1928 255-byte hostname limit
+  let lenErr = null
+  try { await connectViaSocks5('socks5://127.0.0.1:1', 'a'.repeat(256), 80) } catch (e) { lenErr = e }
+  assert(lenErr && /255/.test(lenErr.message), 'expected 255-byte hostname guard')
+
+  // EOF during SOCKS5 and HTTP proxy handshakes must reject instead of hanging
+  const openSockets = new Set()
+  const track = (sock) => { openSockets.add(sock); sock.on('close', () => openSockets.delete(sock)); sock.on('error', () => {}) }
+  const eofSrv = net.createServer((sock) => { track(sock); sock.end() })
+  await new Promise((r) => eofSrv.listen(0, '127.0.0.1', r))
+  const eofPort = eofSrv.address().port
+
+  // Unoffered 0x02 auth method must be rejected
+  const authMismatchSrv = net.createServer((sock) => {
+    track(sock)
+    sock.once('data', () => sock.write(Buffer.from([0x05, 0x02])))
+  })
+  await new Promise((r) => authMismatchSrv.listen(0, '127.0.0.1', r))
+  const mismatchPort = authMismatchSrv.address().port
+
+  try {
+    let sErr = null
+    try { await connectViaSocks5(`socks5://127.0.0.1:${eofPort}`, '[::1]', 443) } catch (e) { sErr = e }
+    assert(sErr && /closed/i.test(sErr.message), `expected SOCKS5 EOF error, got: ${sErr?.message}`)
+
+    let hErr = null
+    try { await connectViaHttpProxy(`http://127.0.0.1:${eofPort}`, '[::1]', 443) } catch (e) { hErr = e }
+    assert(hErr && /closed/i.test(hErr.message), `expected HTTP proxy EOF error, got: ${hErr?.message}`)
+
+    let mErr = null
+    try { await connectViaSocks5(`socks5://127.0.0.1:${mismatchPort}`, 'example.test', 443) } catch (e) { mErr = e }
+    assert(mErr && /rejected/i.test(mErr.message), `expected unoffered 0x02 rejection, got: ${mErr?.message}`)
+  } finally {
+    for (const s of openSockets) s.destroy()
+    await new Promise((r) => eofSrv.close(r))
+    await new Promise((r) => authMismatchSrv.close(r))
+  }
+  return 'IPv6 + 255-byte + EOF + 0x02 guard'
+})
+
+await check('mergeNoProxy preserves existing entries and adds loopback', () => {
+  const merged = mergeNoProxy('corp.internal, example.com')
+  assert(merged === 'corp.internal,example.com,127.0.0.1,localhost,::1', `unexpected mergeNoProxy: ${merged}`)
+  const dedup = mergeNoProxy('localhost,::1,corp.internal')
+  assert(dedup === 'localhost,::1,corp.internal,127.0.0.1', `duplicate entry: ${dedup}`)
+  return merged
+})
+
+await check('SSRF protocol-relative and malformed URLs return 400', async () => {
+  assert(parseRequestUrl('//127.0.0.1:9999/secret') === null, 'protocol-relative URL accepted')
+  assert(parseRequestUrl('/\\evil.test/x') === null, 'backslash URL accepted')
+  assert(parseRequestUrl('http://evil.test/x') === null, 'absolute URL accepted')
+  assert(parseRequestUrl('/api/ping?a=1')?.pathname === '/api/ping', 'valid origin-form URL rejected')
+
+  const rawGet = (rawPath) => new Promise((resolve, reject) => {
+    const parsed = new URL(bridgeUrl)
+    const req = http.request({ hostname: parsed.hostname, port: parsed.port, path: rawPath, method: 'GET' }, (res) => {
+      res.resume()
+      res.once('end', () => resolve(res.statusCode))
+    })
+    req.once('error', reject)
+    req.end()
+  })
+  assert((await rawGet('//127.0.0.1:9999/secret')) === 400, 'protocol-relative path did not return 400')
+  assert((await rawGet('/\\evil.test/x')) === 400, 'backslash path did not return 400')
+  return '//host and /\\host returned 400'
+})
+
+await check('>1 MiB egress body returns 413 and non-prompt engine POST streams intact', async () => {
+  const big = Buffer.alloc(1024 * 1024 + 65536, 0x61)
+  const expectedHash = crypto.createHash('sha256').update(big).digest('hex')
+
+  const egressRes = await fetch(bridgeUrl + '/_arcodeapp/egress/config', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: big,
+  })
+  assert(egressRes.status === 413, `expected 413 on >1 MiB egress POST, got ${egressRes.status}`)
+
+  const engineRes = await fetch(bridgeUrl + '/api/echo-size', {
+    method: 'POST',
+    headers: { 'content-type': 'application/octet-stream' },
+    body: big,
+  })
+  assert(engineRes.status === 200, `expected 200 on >1 MiB engine stream, got ${engineRes.status}`)
+  const echoed = await engineRes.json()
+  assert(echoed.bytes === big.length && echoed.sha256 === expectedHash, `stream mismatch: ${JSON.stringify(echoed)}`)
+  return `${big.length} bytes streamed intact; egress 413`
+})
+
+await check('stopping the bridge reaps both bridge and engine', async () => {
   assert(bridgeChild?.pid > 0, 'bridge pid missing')
   const pid = bridgeChild.pid
+  let enginePid = null
+  try {
+    const lock = JSON.parse(await fsp.readFile(path.join(root, 'bridge.json'), 'utf8'))
+    if (Number.isInteger(lock?.enginePid) && lock.enginePid > 0) enginePid = lock.enginePid
+  } catch {}
+  assert(enginePid > 0, 'bridge.json missing enginePid')
+
   killTree(pid)
-  let stopped = false
+  let bridgeStopped = false
+  let engineStopped = false
   for (let i = 0; i < 60; i += 1) {
-    if (!alive(pid)) { stopped = true; break }
+    if (!alive(pid)) bridgeStopped = true
+    if (!alive(enginePid)) engineStopped = true
+    if (bridgeStopped && engineStopped) break
     await new Promise((r) => setTimeout(r, 100))
   }
-  assert(stopped, `bridge pid ${pid} still alive`)
-  return `pid ${pid} reaped`
+  assert(bridgeStopped, `bridge pid ${pid} still alive`)
+  assert(engineStopped, `engine pid ${enginePid} still alive`)
+  return `bridge ${pid} + engine ${enginePid} reaped`
 })
 
 await new Promise((resolve) => socksServer.close(resolve))

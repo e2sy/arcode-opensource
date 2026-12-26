@@ -24,7 +24,7 @@ import { spawn } from 'node:child_process'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { existsSync } from 'node:fs'
-import { readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 
@@ -128,6 +128,27 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
+function killPidTree(pid, force) {
+  if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0) return
+  if (process.platform === 'win32') {
+    const args = force ? ['/pid', String(pid), '/T', '/F'] : ['/pid', String(pid), '/T']
+    spawn('taskkill', args, { windowsHide: true, stdio: 'ignore' }).unref()
+    return
+  }
+  const sig = force ? 'SIGKILL' : 'SIGTERM'
+  try {
+    process.kill(-pid, sig)
+  } catch (err) {
+    if (err?.code === 'ESRCH') {
+      try {
+        process.kill(pid, sig)
+      } catch {
+        // already gone
+      }
+    }
+  }
+}
+
 async function stop(options = {}) {
   const file = options.file ?? fallback()
   const state = await readState(file)
@@ -135,25 +156,21 @@ async function stop(options = {}) {
     await rm(file, { force: true }).catch(() => undefined)
     return
   }
-  const killTree = (force) => {
-    if (process.platform === 'win32') {
-      // On Windows the bridge owns the engine child; terminate the whole tree.
-      spawn('taskkill', ['/pid', String(state.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' }).unref()
-      return
-    }
-    try {
-      process.kill(state.pid, force ? 'SIGKILL' : 'SIGTERM')
-    } catch {
-      // already gone
-    }
-  }
-  killTree(false)
+  killPidTree(state.pid, false)
   for (let attempt = 0; attempt <= STOP_POLL_ATTEMPTS; attempt += 1) {
     if (!isAlive(state.pid)) break
     if (attempt < STOP_POLL_ATTEMPTS) await sleep(STOP_POLL_INTERVAL_MS)
   }
-  if (isAlive(state.pid)) killTree(true)
-  await rm(file, { force: true }).catch(() => undefined)
+  if (isAlive(state.pid)) {
+    killPidTree(state.pid, true)
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+      if (!isAlive(state.pid)) break
+      await sleep(STOP_POLL_INTERVAL_MS)
+    }
+  }
+  if (!isAlive(state.pid)) {
+    await rm(file, { force: true }).catch(() => undefined)
+  }
 }
 
 function startProcess(binary, args, env) {
@@ -199,25 +216,34 @@ function startProcess(binary, args, env) {
 function waitForUrl(proc, timeoutMs) {
   return new Promise((resolve, reject) => {
     const deadline = Date.now() + timeoutMs
+    let matchedUrl = null
+    let flushDeadline = 0
     const tick = () => {
       const err = proc.error()
       if (err) {
         reject(new Error(`Failed to start server: ${err.message}`))
         return
       }
-      const match = LISTEN_PATTERN.exec(proc.tail())
-      if (match) {
-        resolve(match[1].replace(/[.,;]+$/, ''))
-        return
+      const tail = proc.tail()
+      const match = LISTEN_PATTERN.exec(tail)
+      if (match && !matchedUrl) {
+        matchedUrl = match[1].replace(/[.,;]+$/, '')
+        flushDeadline = Math.min(deadline, Date.now() + 250)
+      }
+      if (matchedUrl) {
+        const afterMatch = tail.slice(tail.indexOf(match ? match[0] : matchedUrl))
+        const lineEnded = afterMatch.includes('\n') || proc.closed() || /reused pid \d+/i.test(tail)
+        if (lineEnded || Date.now() >= flushDeadline) {
+          resolve(matchedUrl)
+          return
+        }
       }
       if (proc.closed()) {
-        const tail = proc.tail().trim()
-        reject(new Error(`Server process exited before listening${tail ? `\n${tail}` : ''}`))
+        reject(new Error(`Server process exited before listening${tail.trim() ? `\n${tail.trim()}` : ''}`))
         return
       }
       if (Date.now() >= deadline) {
-        const tail = proc.tail().trim()
-        reject(new Error(`Timed out waiting for the server to listen${tail ? `\n${tail}` : ''}`))
+        reject(new Error(`Timed out waiting for the server to listen${tail.trim() ? `\n${tail.trim()}` : ''}`))
         return
       }
       setTimeout(tick, 25)
@@ -298,11 +324,7 @@ async function ensureOnce(options = {}) {
     const reused = /reused pid (\d+)/.exec(proc.tail())
     if (reused) reusedPid = Number(reused[1])
   } catch (err) {
-    try {
-      if (proc.child.pid) process.kill(proc.child.pid, 'SIGKILL')
-    } catch {
-      // already gone
-    }
+    if (proc.child.pid) killPidTree(proc.child.pid, true)
     proc.release()
     throw err
   }
@@ -316,13 +338,10 @@ async function ensureOnce(options = {}) {
   }
 
   try {
+    await mkdir(dirname(file), { recursive: true })
     await writeFile(file, JSON.stringify(state), { mode: 0o600 })
   } catch (err) {
-    try {
-      if (proc.child.pid) process.kill(proc.child.pid, 'SIGKILL')
-    } catch {
-      // already gone
-    }
+    if (proc.child.pid) killPidTree(proc.child.pid, true)
     proc.release()
     throw new Error(`Failed to record the background service: ${err.message}`)
   }
@@ -331,15 +350,18 @@ async function ensureOnce(options = {}) {
   return { url, auth: { type: 'basic', username: USERNAME, password: '' } }
 }
 
-// One ensure() at a time per process: concurrent window starts share the same
-// promise instead of each spawning their own bridge.
-let ensureInFlight = null
+// One ensure() at a time per state file: concurrent window starts targeting
+// the same service.json share one promise instead of spawning duplicates.
+const ensureInFlight = new Map()
 function ensure(options = {}) {
-  if (ensureInFlight) return ensureInFlight
-  ensureInFlight = ensureOnce(options).finally(() => {
-    ensureInFlight = null
+  const key = resolve(options.file ?? fallback())
+  const pending = ensureInFlight.get(key)
+  if (pending) return pending
+  const promise = ensureOnce(options).finally(() => {
+    ensureInFlight.delete(key)
   })
-  return ensureInFlight
+  ensureInFlight.set(key, promise)
+  return promise
 }
 
 export const Service = { discover, ensure, stop, headers }
