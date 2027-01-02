@@ -5,6 +5,29 @@ application's own version scheme (see `app/VERSION`).
 
 ## [Unreleased]
 
+### Fixed - Update button looked dead: no persistent result, bridge over-gated
+
+- The toolbar **Update** pill gave feedback only through a centered toast that
+  collided with the composer/Quick Dock and vanished in ~4.5 s; the button
+  itself snapped straight back to `Update`, so a successful check was
+  indistinguishable from a dead click. A completed check now flips the pill
+  into a persistent green **`✓ Up to date · <version>`** state (auto-reverts
+  after ~5 s), with the full version in the tooltip and the toast relocated to
+  a clear spot above the left toolbar.
+- The update check was gated on `window.electron.rotateWarp` via the shared
+  `hasIPC` flag. Shells that expose the `arcode.update*` bridge without the
+  rotation bridge were wrongly sent down the browser-fallback path (opening
+  the GitHub releases page instead of checking in-app). The check, status
+  refresh and ready/progress subscriptions now bind directly to the update
+  API; the GitHub fallback fires only when no update bridge exists at all.
+- Added an explicit `unavailable` result state and a 45 s renderer-side guard
+  around the check IPC, so a network/proxy failure or a wedged bridge leaves
+  the pill on **Retry update** / **Update unavailable** instead of spinning
+  on `Checking…` forever.
+- Test: `scripts/test-github-update.mjs` adds regression checks for the
+  decoupled bridge, persistent result state, timeout guard, `unavailable`
+  handling and toast anchoring (46 checks).
+
 ### Fixed - testing loader served stale after a renderer reload
 
 - `oc://` protocol responses now send `Cache-Control: no-store` and

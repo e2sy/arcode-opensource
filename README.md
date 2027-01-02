@@ -167,6 +167,13 @@ session workspace, `Connected` model handshake and a streamed reply.*
 - **`actions.run(id)`** joins the `window.ArcodeTesting` API for invoking any Command Center action by id.
 - Self-check coverage grows to **145 static / 199 live / 156 exe** checks; the New Year pack is driven end-to-end by `node scripts/arcode-testing-tool.mjs --live`.
 
+### Update button no longer looks dead on "up to date" (Unreleased)
+
+- **Persistent in-button result.** A manual Update check now ends on a green `✓ Up to date · <version>` pill state (full version in the tooltip) instead of only a short-lived centered toast that could be hidden behind the composer; the toast is anchored above the left toolbar.
+- **Bridge decoupled from rotation.** The Update flow binds directly to `window.electron.arcode.*`; a shell with the update bridge but no `rotateWarp` bridge no longer gets bounced to the GitHub releases page. The browser fallback now fires only when the update API itself is missing.
+- **Failure visibility.** `unavailable` results and IPC timeouts (45 s renderer guard) leave the pill on `Update unavailable` / `Retry update` with the reason in the tooltip and toast, instead of spinning on `Checking…`.
+- Coverage: `scripts/test-github-update.mjs` now asserts the decoupled bridge, persistent result state, timeout guard, `unavailable` handling and toast anchoring.
+
 ### Startup splash removed, update button repaired, features in the standard app (2027.2.28.5)
 
 - **Startup splash gone.** Opening Arcode goes straight to the workspace; the first-launch wordmark draw, startup splash fallback and startup overlay are disabled, and boot reveals immediately.

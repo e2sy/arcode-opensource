@@ -67,17 +67,17 @@
     }
     #ui-bar .oc-egress-pill-main:disabled { cursor: wait; opacity: .7; }
     #ui-toast {
-      position: fixed; bottom: 52px; left: 50%;
-      transform: translateX(-50%) translateY(20px);
+      position: fixed; bottom: 58px; left: 12px;
+      transform: translateY(16px);
       background-color: #1e1b4b; color: #e0e7ff; border: 1px solid #4338ca;
       padding: 9px 16px; border-radius: 8px;
       font-size: 12.5px; font-weight: 500;
       box-shadow: 0 8px 24px rgba(0, 0, 0, .25);
       z-index: 1000000; opacity: 0; pointer-events: none;
       transition: all .25s cubic-bezier(.16, 1, .3, 1);
-      max-width: 70vw; text-align: center;
+      max-width: min(440px, calc(100vw - 24px)); text-align: left;
     }
-    #ui-toast.show { transform: translateX(-50%) translateY(0); opacity: 1; }
+    #ui-toast.show { transform: translateY(0); opacity: 1; }
     #ui-btn-community {
       display: inline-flex; align-items: center; gap: 6px;
       height: 30px; padding: 0 10px 0 6px;
@@ -283,6 +283,9 @@
     #ui-btn-update[data-state="busy"] { cursor: wait; }
     #ui-btn-update[data-state="ready"] { background: #3a3550; box-shadow: 0 0 0 1px rgba(255, 255, 255, .32) inset; }
     #ui-btn-update[data-state="error"] { background: #4a2836; }
+    #ui-btn-update[data-state="current"] { background: #22352b; box-shadow: 0 0 0 1px rgba(110, 231, 160, .42) inset; }
+    #ui-btn-update[data-state="note"] { background: #2c2c44; box-shadow: 0 0 0 1px rgba(165, 180, 252, .38) inset; }
+    #ui-btn-update[data-state="error"] .acu-ico { background: rgba(255, 120, 140, .22); }
     #ui-btn-update .acu-label { position: relative; z-index: 1; }
     #ui-btn-update .acu-ico {
       position: relative; z-index: 1;
@@ -350,6 +353,18 @@
   let updateError = "";
   let updateReady = false;
   let updateTimer = null;
+  let updateNote = "";
+  let updateNoteKind = "ok";
+  let updateNoteTitle = "";
+  let updateNoteTimer = null;
+  function flashUpdateNote(text, kind, ms, title) {
+    updateNote = text || "";
+    updateNoteKind = kind === "error" ? "error" : kind === "info" ? "info" : "ok";
+    updateNoteTitle = title || text || "";
+    if (updateNoteTimer) clearTimeout(updateNoteTimer);
+    updateNoteTimer = setTimeout(() => { updateNote = ""; updateNoteTitle = ""; updateNoteTimer = null; renderUpdate(); }, ms || 6000);
+    renderUpdate();
+  }
 
   function renderUpdate() {
     if (!updateBtn) return;
@@ -375,9 +390,15 @@
       state = "error";
       label = "Retry update";
       title = `Update failed: ${updateError}`;
+    } else if (updateNote) {
+      state = updateNoteKind === "error" ? "error" : updateNoteKind === "info" ? "note" : "current";
+      label = updateNote;
+      title = updateNoteTitle || label;
     }
     updateBtn.dataset.state = state;
     updateLabel.textContent = label;
+    const updateIco = updateBtn.querySelector(".acu-ico");
+    if (updateIco) updateIco.textContent = state === "current" ? "✓" : state === "error" ? "!" : state === "ready" ? "↓" : "↻";
     updateBtn.title = title;
     updateBtn.setAttribute("aria-busy", updateBusy ? "true" : "false");
   }
@@ -393,7 +414,7 @@
 
   async function refreshUpdateStatus() {
     const statusFn = updateApi("updateStatus");
-    if (!hasIPC || !statusFn) return;
+    if (!statusFn) return;
     try {
       const st = await statusFn();
       if (!st) return;
@@ -456,9 +477,25 @@
     }
   }
 
+  function withUpdateTimeout(promise, ms, label) {
+    let timer = null;
+    const guard = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(label || "update request timed out")), ms);
+    });
+    return Promise.race([promise, guard]).finally(() => clearTimeout(timer));
+  }
+
   async function runUpdateCheck(opts = {}) {
     const checkFn = updateApi("checkForUpdate");
-    if (!hasIPC || !checkFn) {
+    // The update bridge lives under window.electron.arcode and must not be
+    // gated on the unrelated rotateWarp bridge (older shells can have one
+    // without the other). Only a genuinely missing check API falls back to
+    // the releases page.
+    if (!checkFn) {
+      updateBusy = false;
+      updateReady = false;
+      updateError = "";
+      flashUpdateNote("Opening GitHub…", "info", 4000);
       const openFn = updateApi("openUpdateRelease");
       if (openFn) openFn().catch(() => {});
       else window.open("https://github.com/e2sy/arcode-opensource/releases/latest", "_blank", "noopener");
@@ -469,9 +506,17 @@
     updateBusy = true;
     updatePercent = 0;
     updateError = "";
+    updateNote = "";
+    updateNoteTitle = "";
     renderUpdate();
     try {
-      const res = await checkFn({ force: opts.force !== false });
+      // Main side already aborts its GitHub fetch at 25s; this guard covers a
+      // wedged IPC bridge so the button can never stay stuck on Checking.
+      const res = await withUpdateTimeout(
+        Promise.resolve(checkFn({ force: opts.force !== false })),
+        45000,
+        "GitHub did not answer in time"
+      );
       const status = res && res.status;
       if (status === "ready") {
         updateBusy = false;
@@ -480,24 +525,37 @@
         updatePercent = 100;
         renderUpdate();
         if (opts.install !== false) await installVerifiedUpdate();
-        else showToast(`Arcode ${updateVersion} is ready — click the Update button to install.`, 6000);
+        else {
+          flashUpdateNote(`Install v${updateVersion}`, "ok", 8000, `Arcode ${updateVersion} is downloaded and verified — click Install to restart.`);
+          showToast(`Arcode ${updateVersion} is ready — click the Update button to install.`, 6000);
+        }
         return;
       }
       updateBusy = false;
       if (status === "up-to-date") {
         updateReady = false;
         updateError = "";
-        renderUpdate();
-        showToast(`You're on the latest version (v${(res && res.version) || "current"}).`, 4500);
+        const v = (res && (res.version || res.latest)) || "";
+        const cleanV = String(v).replace(/^v/i, "");
+        const shortV = cleanV.replace(/-v\d+-beta$/i, "");
+        flashUpdateNote(shortV ? `Up to date · ${shortV}` : "Up to date ✓", "ok", 5200, cleanV ? `You're on the latest version (v${cleanV}).` : "You're on the latest version.");
+        showToast(cleanV ? `You're on the latest version (v${cleanV}).` : "You're on the latest version.", 3800);
         return;
       }
       updateReady = false;
-      updateError = (res && res.message) || "update check failed";
+      if (status === "unavailable") {
+        updateError = (res && res.message) || "GitHub unreachable";
+        flashUpdateNote("Update unavailable", "error", 7000, `Could not reach the update service: ${updateError}. Check the connection/proxy and retry.`);
+      } else {
+        updateError = (res && res.message) || "update check failed";
+      }
       renderUpdate();
       showToast("Update check failed — " + updateError, 9000);
     } catch (err) {
       updateBusy = false;
+      updateReady = false;
       updateError = err && err.message ? err.message : String(err);
+      flashUpdateNote("Retry update", "error", 8000, `Update check failed: ${updateError}`);
       renderUpdate();
       showToast("Update check failed — " + updateError, 9000);
     }
@@ -518,7 +576,7 @@
       runUpdateCheck({ force: true, install: true });
     });
     const onReadyFn = updateApi("onUpdateReady");
-    if (hasIPC && onReadyFn) {
+    if (onReadyFn) {
       onReadyFn((info) => {
         updateReady = true;
         updateBusy = false;
@@ -529,7 +587,7 @@
       });
     }
     const onProgressFn = updateApi("onUpdateProgress");
-    if (hasIPC && onProgressFn) {
+    if (onProgressFn) {
       onProgressFn((info) => {
         updateBusy = true;
         updatePercent = Math.max(0, Math.min(100, Number(info && info.percent) || 0));

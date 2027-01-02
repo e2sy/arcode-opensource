@@ -85,7 +85,12 @@ check('toolbar renders static update button', toolbar.includes('id="ui-btn-updat
 check('toolbar has no animated rainbow update css', !/pride-stripes|pride-glow|pride-shine/.test(toolbar))
 check('toolbar wires update flow', toolbar.includes('checkForUpdate') && toolbar.includes('installUpdate') && toolbar.includes('onUpdateReady'))
 check('toolbar uses preload arcode namespace', toolbar.includes('window.electron.arcode') && !/window\.electron\.(checkForUpdate|installUpdate|updateStatus|onUpdateReady|onUpdateProgress)/.test(toolbar))
+check('toolbar update check is not gated on rotateWarp bridge', !/if \(!hasIPC \|\| !checkFn\)/.test(toolbar) && toolbar.includes('const checkFn = updateApi("checkForUpdate")'))
+check('toolbar gives persistent in-button result states', toolbar.includes('flashUpdateNote') && toolbar.includes('data-state="current"') && toolbar.includes('Up to date ·'))
+check('toolbar guards a wedged update IPC with a timeout', toolbar.includes('withUpdateTimeout') && toolbar.includes('GitHub did not answer in time'))
+check('toolbar handles unavailable status explicitly', toolbar.includes('status === "unavailable"') && toolbar.includes('Update unavailable'))
 check('preload exposes checkForUpdates alias for the version pill', preload.includes('checkForUpdates:t=>e.ipcRenderer.invoke(`arcode:update-check`'))
+check('toolbar toast is anchored above the left toolbar, not under the composer', /#ui-toast\s*\{[^}]*left:\s*12px/.test(toolbar) && !/#ui-toast\s*\{[^}]*left:\s*50%/.test(toolbar))
 check('confirm handler validates only so install runs once', (() => {
   const start = updater.indexOf("handle('arcode:update-confirm'")
   const end = updater.indexOf("handle('arcode:update-open-release'")
